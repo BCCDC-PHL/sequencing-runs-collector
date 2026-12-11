@@ -33,6 +33,10 @@ def get_instrument_info_by_sequencing_run_id(sequencing_run_id):
         instrument['instrument_type'] = "ILLUMINA"
         instrument['instrument_model'] = "NEXTSEQ"
         instrument['instrument_id'] = sequencing_run_id.split('_')[1]
+    elif re.match(illumina.MISEQ_I100_RUN_ID_REGEX, sequencing_run_id):
+        instrument['instrument_type'] = "ILLUMINA"
+        instrument['instrument_model'] = "MISEQ_I100"
+        instrument['instrument_id'] = sequencing_run_id.split('_')[1]
     elif re.match(nanopore.GRIDION_RUN_ID_REGEX, sequencing_run_id):
         instrument['instrument_type'] = "NANOPORE"
         instrument['instrument_model'] = "GRIDION"
@@ -77,7 +81,9 @@ def run_id_to_date(run_id):
 def find_runs(config: dict[str, object]) -> Iterable[Optional[dict[str, object]]]:
     """
     Find all sequencing runs under all of the `run_parent_dirs` from the config.
-    Runs are found by matching sub-directory names against the following regexes: `"\\d{6}_M\\d{5}_\\d+_\\d{9}-[A-Z0-9]{5}"` (MiSeq) and `"\\d{6}_VH\\d{5}_\\d+_[A-Z0-9]{9}"` (NextSeq)
+    Runs are found by matching sub-directory names against the run ID regexes for each supported
+    instrument model (see `get_instrument_info_by_sequencing_run_id`). Only directories containing
+    an `upload_complete.json` file are returned.
 
     :param config: Application config.
     :type config: dict[str, object]
@@ -159,8 +165,19 @@ def collect_illumina_run(config, run):
     sequencing_run['instrument_id'] = instrument.get('instrument_id')
 
     
-    interop_summary = illumina.get_illumina_interop_summary(run_dir)
-    sequencing_run.update(interop_summary)
+    # InterOp parsing depends on the illumina-interop library supporting the
+    # instrument's InterOp format. If it can't be read, still collect the
+    # rest of the run (libraries, FASTQ stats) and leave run metrics blank.
+    try:
+        interop_summary = illumina.get_illumina_interop_summary(run_dir)
+        sequencing_run.update(interop_summary)
+    except Exception as e:
+        logging.error(json.dumps({
+            'event_type': 'interop_summary_failed',
+            'sequencing_run_id': run_id,
+            'run_dir': run_dir,
+            'error': str(e),
+        }))
     runinfo = illumina.get_runinfo(run_dir)
     sequencing_run.update(runinfo)
 
@@ -195,7 +212,7 @@ def collect_illumina_run(config, run):
             parsed_samplesheet = samplesheet.parse_samplesheet(samplesheet_path, instrument['instrument_type'], instrument['instrument_model'])
             if instrument['instrument_model'].upper() == "MISEQ":
                 sequencing_run['experiment_name'] = parsed_samplesheet.get('header', {}).get('experiment_name', None)
-            elif instrument['instrument_model'].upper() == "NEXTSEQ":
+            elif instrument['instrument_model'].upper() in ("NEXTSEQ", "MISEQ_I100"):
                 sequencing_run['experiment_name'] = parsed_samplesheet.get('header', {}).get('run_name', None)
 
             collect_fastq_stats = config.get('collect_fastq_stats', False)

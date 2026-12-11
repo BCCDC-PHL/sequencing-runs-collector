@@ -1,0 +1,185 @@
+import csv
+import gzip
+import os
+import re
+import tempfile
+import textwrap
+import unittest
+
+import sequencing_runs_collector.core as core
+import sequencing_runs_collector.illumina as illumina
+
+
+I100_RUN_ID = "20261208_SH01373_0012_ASC2249259-SC3"
+
+# Structure taken from a real i100 run; sample IDs and projects are made up.
+I100_SAMPLESHEET = textwrap.dedent("""\
+    [Header],
+    FileFormatVersion,2
+    RunName,SampleSheet-20261208-300cyc-SH01373
+    InstrumentPlatform,MiSeqi100Series
+    IndexOrientation,Forward
+    AnalysisLocation,Local
+
+    [Reads]
+    Read1Cycles,151
+    Read2Cycles,151
+    Index1Cycles,10
+    Index2Cycles,10
+
+    [Sequencing_Settings]
+    InputContainerIdentifier,SC2249259-SC3
+    LibraryPrepKits,IlluminaDNAPrep
+
+    [BCLConvert_Settings]
+    SoftwareVersion,4.4.6
+    AdapterRead1,CTGTCTCTTATACACATCT
+    AdapterRead2,CTGTCTCTTATACACATCT
+    OverrideCycles,R1:Y151;I1:I10;I2:I10;R2:Y151
+    FastqCompressionFormat,gzip
+    NoLaneSplitting,TRUE
+    GenerateFastqcMetrics,TRUE
+
+    [BCLConvert_Data]
+    Sample_ID,Index,Index2
+    TEST-001,AAAAAAAAAA,CCCCCCCCCC
+    TEST-002,GGGGGGGGGG,TTTTTTTTTT
+    ntc20261207,ACACACACAC,GTGTGTGTGT
+
+    [Cloud_Settings]
+    GeneratedVersion,2.9.0.202509222053
+
+    [Cloud_Data]
+    Sample_ID,ProjectName,LibraryName,LibraryPrepKitName,IndexAdapterKitName
+    TEST-001,proj_a,TEST-001_AAAAAAAAAA_CCCCCCCCCC,IlluminaDNAPrep,IDT
+    TEST-002,proj_b,TEST-002_GGGGGGGGGG_TTTTTTTTTT,IlluminaDNAPrep,IDT
+    ntc20261207,proj_a,ntc20261207_ACACACACAC_GTGTGTGTGT,IlluminaDNAPrep,IDT
+    """)
+
+# Index reads come first on the i100.
+I100_RUNINFO = (
+    '<?xml version="1.0"?>\n'
+    '<RunInfo Version="7"><Run Id="20261208_SH01373_0012_ASC2249259-SC3" Number="12">'
+    '<Flowcell>BXD88311-2107_BXD88311-1519</Flowcell><Instrument>SH01373</Instrument>'
+    '<Date>2026-12-08T20:40:30Z</Date><Reads>'
+    '<Read Number="1" NumCycles="10" IsIndexedRead="Y" IsReverseComplement="N" IsPairedEndComplete="N"/>'
+    '<Read Number="2" NumCycles="10" IsIndexedRead="Y" IsReverseComplement="N" IsPairedEndComplete="N"/>'
+    '<Read Number="3" NumCycles="151" IsIndexedRead="N" IsReverseComplement="N" IsPairedEndComplete="N"/>'
+    '<Read Number="4" NumCycles="151" IsIndexedRead="N" IsReverseComplement="N" IsPairedEndComplete="Y"/>'
+    '</Reads></Run></RunInfo>\n'
+)
+
+
+def _write(path, content):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w') as f:
+        f.write(content)
+
+
+def _write_fastq_gz(path, num_reads):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with gzip.open(path, 'wt') as f:
+        for i in range(num_reads):
+            f.write(f"@r{i}\n{'ACGT' * 10}\n+\n{'I' * 40}\n")
+
+
+def make_i100_run(parent_dir):
+    run_dir = os.path.join(parent_dir, I100_RUN_ID)
+    _write(os.path.join(run_dir, 'RunInfo.xml'), I100_RUNINFO)
+    _write(os.path.join(run_dir, 'SampleSheet.csv'), I100_SAMPLESHEET)
+    _write(os.path.join(run_dir, 'upload_complete.json'), '{}')
+    analysis_dir = os.path.join(run_dir, 'Analysis', '1')
+    _write(os.path.join(analysis_dir, 'inputs', 'SampleSheet.csv'), I100_SAMPLESHEET)
+    fastq_dir = os.path.join(analysis_dir, 'Data', 'BCLConvert', 'fastq')
+    for name, sample_num, num_reads in [('Undetermined', 0, 1), ('TEST-001', 1, 3), ('TEST-002', 2, 5), ('ntc20261207', 3, 0)]:
+        for read in ('R1', 'R2'):
+            _write_fastq_gz(os.path.join(fastq_dir, f"{name}_S{sample_num}_L001_{read}_001.fastq.gz"), num_reads)
+    # Per-sample report dirs alongside fastq/, as on the real instrument
+    os.makedirs(os.path.join(analysis_dir, 'Data', 'BCLConvert', 'TEST-001'))
+    return run_dir
+
+
+class TestI100Detection(unittest.TestCase):
+    def test_run_id_detected_as_i100(self):
+        info = core.get_instrument_info_by_sequencing_run_id(I100_RUN_ID)
+        self.assertEqual(info, {'instrument_type': 'ILLUMINA', 'instrument_model': 'MISEQ_I100', 'instrument_id': 'SH01373'})
+        self.assertEqual(core.run_id_to_date(I100_RUN_ID), '2026-12-08')
+
+    def test_other_run_ids_not_detected_as_i100(self):
+        for run_id in ["240101_VH00123_12_AAAAAAAM5", "240101_M00123_0012_000000000-ABCDE", "20240101_1200_X1_FAX12345_abcd1234"]:
+            self.assertIsNone(re.match(illumina.MISEQ_I100_RUN_ID_REGEX, run_id), run_id)
+            self.assertNotEqual(core.get_instrument_info_by_sequencing_run_id(run_id)['instrument_model'], 'MISEQ_I100')
+
+    def test_find_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_i100_run(tmp)
+            runs = [r for r in core.scan({'run_parent_dirs': [tmp]}) if r]
+        self.assertEqual([(r['run_id'], r['instrument_model']) for r in runs], [(I100_RUN_ID, 'MISEQ_I100')])
+
+
+class TestI100Collection(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.run_dir = make_i100_run(self.tmp.name)
+        self.run = {'run_id': I100_RUN_ID, 'instrument_type': 'ILLUMINA', 'instrument_model': 'MISEQ_I100', 'run_dir': self.run_dir}
+        self.config = {
+            'output_directory': os.path.join(self.tmp.name, 'out'),
+            'collect_fastq_stats': True,
+            'num_fastq_stats_collection_processes': 1,
+            'project_id_translation': {'proj_a': 'translated_a'},
+        }
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_runinfo_with_index_reads_first(self):
+        info = illumina.get_runinfo(self.run_dir)
+        self.assertEqual((info['num_cycles_r1'], info['num_cycles_r2']), (151, 151))
+
+    def test_collect_run(self):
+        # There's no InterOp in the synthetic run, so this also checks that an
+        # InterOp failure doesn't stop the rest of the run from being collected.
+        collected = core.collect_illumina_run(self.config, self.run)
+
+        self.assertEqual(collected['sequencing_run_id'], I100_RUN_ID)
+        self.assertEqual(collected['instrument_id'], 'SH01373')
+        self.assertEqual(collected['run_date'], '2026-12-08')
+        self.assertEqual(collected['flowcell_id'], 'ASC2249259-SC3')
+        self.assertEqual(collected['experiment_name'], 'SampleSheet-20261208-300cyc-SH01373')
+        self.assertEqual((collected['num_cycles_r1'], collected['num_cycles_r2']), (151, 151))
+
+        self.assertEqual(len(collected['demultiplexings']), 1)
+        demux = collected['demultiplexings'][0]
+        self.assertEqual(demux['demultiplexing_id'], f"{I100_RUN_ID}-DEMUX-1")
+        self.assertEqual(demux['samplesheet_path'], os.path.join('Analysis', '1', 'inputs', 'SampleSheet.csv'))
+        self.assertEqual(demux['fastq_dir_path'], os.path.join('Analysis', '1', 'Data', 'BCLConvert', 'fastq'))
+
+        libs = {lib['library_id']: lib for lib in demux['sequenced_libraries']}
+        self.assertEqual(set(libs), {'TEST-001', 'TEST-002', 'ntc20261207'})
+        lib = libs['TEST-001']
+        self.assertEqual(lib['project_id_samplesheet'], 'proj_a')
+        self.assertEqual(lib['project_id_translated'], 'translated_a')
+        self.assertEqual(libs['TEST-002']['project_id_translated'], 'proj_b')
+        self.assertEqual((lib['index'], lib['index2']), ('AAAAAAAAAA', 'CCCCCCCCCC'))
+        self.assertEqual(lib['fastq_filename_r1'], 'TEST-001_S1_L001_R1_001.fastq.gz')
+        self.assertEqual(lib['fastq_filename_r2'], 'TEST-001_S1_L001_R2_001.fastq.gz')
+        self.assertEqual(lib['sample_number'], 1)
+        self.assertEqual(lib['num_reads'], 6)
+        self.assertEqual(libs['TEST-002']['num_reads'], 10)
+        self.assertEqual(lib['q30_percent'], 100.0)
+        # Empty FASTQs (e.g. a clean NTC) shouldn't break stats collection
+        self.assertEqual(libs['ntc20261207']['num_reads'], 0)
+
+    def test_collect_and_write_run(self):
+        self.assertTrue(core.collect_and_write_run(self.config, self.run))
+        run_out = os.path.join(self.config['output_directory'], 'illumina', I100_RUN_ID)
+        demux_id = f"{I100_RUN_ID}-DEMUX-1"
+        libs_csv = os.path.join(run_out, 'demultiplexings', demux_id, f"{demux_id}_sequenced_libraries.csv")
+        with open(libs_csv) as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(sorted(r['library_id'] for r in rows), ['TEST-001', 'TEST-002', 'ntc20261207'])
+        self.assertTrue(os.path.exists(os.path.join(run_out, f"{I100_RUN_ID}_run_summary.csv")))
+
+
+if __name__ == '__main__':
+    unittest.main()

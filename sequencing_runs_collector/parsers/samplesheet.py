@@ -458,13 +458,14 @@ def parse_samplesheet(samplesheet_path: str, instrument_type: str, instrument_mo
     :type samplesheet_path: str
     :param instrument_type: One of `ILLUMINA` or `NANOPORE`
     :type instrument_type: str
-    :param instrument_model: One of `MISEQ`, `NEXTSEQ`, `GRIDION`, `PROMETHION`
+    :param instrument_model: One of `MISEQ`, `NEXTSEQ`, `MISEQ_I100`, `GRIDION`, `PROMETHION`
     :type instrument_model: str
     """
     samplesheet = None
     if instrument_model == 'MISEQ':
         samplesheet = parse_samplesheet_miseq(samplesheet_path)
-    elif instrument_model == 'NEXTSEQ':
+    elif instrument_model in ('NEXTSEQ', 'MISEQ_I100'):
+        # The i100 uses the same v2 (BCL Convert) samplesheet format as the NextSeq 2000.
         samplesheet = parse_samplesheet_nextseq(samplesheet_path)
     elif instrument_model == 'GRIDION':
         samplesheet = parse_samplesheet_gridion(samplesheet_path)
@@ -516,7 +517,7 @@ def samplesheet_to_sequenced_libraries(parsed_samplesheet, instrument_model):
                 sequenced_library['index2'] = data_record.get('index2', None)
                 sequenced_libraries.append(sequenced_library)
 
-    elif instrument_model == 'NEXTSEQ':
+    elif instrument_model in ('NEXTSEQ', 'MISEQ_I100'):
         sequenced_libraries_by_library_id = {}
         if 'bclconvert_data' in parsed_samplesheet:
             for bclconvert_record in parsed_samplesheet['bclconvert_data']:
