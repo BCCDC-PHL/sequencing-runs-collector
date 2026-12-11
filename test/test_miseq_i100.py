@@ -70,6 +70,20 @@ I100_RUNINFO = (
 )
 
 
+# First rows of a real i100 Analysis/1/Data/logs/dragen_events.csv. DRAGEN starts
+# twice: once for BCL conversion, then again for FASTQC.
+I100_DRAGEN_EVENTS = textwrap.dedent("""\
+    time,label
+    2026-12-05 04:14:30,DRAGEN START
+    2026-12-05 04:14:31,POPULATE_READ_GROUP_LIST START
+    2026-12-05 04:14:45,BCL CONVERSION START
+    2026-12-05 04:16:27,BCL CONVERSION STOP
+    2026-12-05 04:16:27,DRAGEN STOP
+    2026-12-05 04:16:55,DRAGEN START
+    2026-12-05 04:16:55,FASTQC_READ_LEN_ESTIMATION START
+    """)
+
+
 def _write(path, content):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, 'w') as f:
@@ -90,6 +104,7 @@ def make_i100_run(parent_dir):
     _write(os.path.join(run_dir, 'upload_complete.json'), '{}')
     analysis_dir = os.path.join(run_dir, 'Analysis', '1')
     _write(os.path.join(analysis_dir, 'inputs', 'SampleSheet.csv'), I100_SAMPLESHEET)
+    _write(os.path.join(analysis_dir, 'Data', 'logs', 'dragen_events.csv'), I100_DRAGEN_EVENTS)
     fastq_dir = os.path.join(analysis_dir, 'Data', 'BCLConvert', 'fastq')
     for name, sample_num, num_reads in [('Undetermined', 0, 1), ('TEST-001', 1, 3), ('TEST-002', 2, 5), ('ntc20261207', 3, 0)]:
         for read in ('R1', 'R2'):
@@ -115,6 +130,21 @@ class TestI100Detection(unittest.TestCase):
             make_i100_run(tmp)
             runs = [r for r in core.scan({'run_parent_dirs': [tmp]}) if r]
         self.assertEqual([(r['run_id'], r['instrument_model']) for r in runs], [(I100_RUN_ID, 'MISEQ_I100')])
+
+
+class TestDragenStart(unittest.TestCase):
+    def test_missing_or_unusable_events_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(illumina._get_first_dragen_start(os.path.join(tmp, 'missing.csv')))
+            path = os.path.join(tmp, 'events.csv')
+            _write(path, "time,label\n2026-12-05 04:14:45,BCL CONVERSION START\n")
+            self.assertIsNone(illumina._get_first_dragen_start(path))
+
+    def test_nextseq_uses_first_dragen_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _write(os.path.join(tmp, 'Data', 'dmx_dragen_events.csv'), I100_DRAGEN_EVENTS)
+            ts = illumina.get_demultiplexing_start_timestamp("240101_VH00123_12_AAAAAAAM5", tmp, 'NEXTSEQ')
+            self.assertEqual(ts, '2026-12-05 04:14:30')
 
 
 class TestI100Collection(unittest.TestCase):
@@ -151,6 +181,8 @@ class TestI100Collection(unittest.TestCase):
         self.assertEqual(len(collected['demultiplexings']), 1)
         demux = collected['demultiplexings'][0]
         self.assertEqual(demux['demultiplexing_id'], f"{I100_RUN_ID}-DEMUX-1")
+        # The first DRAGEN START (BCL conversion), not the later FASTQC one
+        self.assertEqual(demux['timestamp_demultiplexing_started'], '2026-12-05 04:14:30')
         self.assertEqual(demux['samplesheet_path'], os.path.join('Analysis', '1', 'inputs', 'SampleSheet.csv'))
         self.assertEqual(demux['fastq_dir_path'], os.path.join('Analysis', '1', 'Data', 'BCLConvert', 'fastq'))
 
@@ -204,11 +236,13 @@ class TestCollectSingleRunOutputDir(unittest.TestCase):
             run = {'run_id': I100_RUN_ID, 'instrument_type': 'ILLUMINA', 'instrument_model': 'MISEQ_I100', 'run_dir': run_dir}
 
             daemon_out = os.path.join(tmp, 'daemon_out')
-            self.assertTrue(core.collect_and_write_run({'output_directory': daemon_out}, run))
+            daemon_config = {'output_directory': daemon_out, 'collect_fastq_stats': True, 'num_fastq_stats_collection_processes': 1}
+            self.assertTrue(core.collect_and_write_run(daemon_config, run))
             daemon_run_out = os.path.join(daemon_out, 'illumina', I100_RUN_ID)
 
             cli_out = os.path.join(tmp, 'new', 'cli_out')  # doesn't exist yet: should be created
-            self.assertEqual(self._run_cli(['--run-dir', run_dir, '--output-dir', cli_out]), 0)
+            # FASTQ stats are on by default for single-run collection
+            self.assertEqual(self._run_cli(['--run-dir', run_dir, '--output-dir', cli_out, '--fastq-stats-processes', '1']), 0)
 
             # Same files as the daemon's per-run folder, but directly in the given dir.
             cli_files = self._relative_files(cli_out)
@@ -229,6 +263,31 @@ class TestCollectSingleRunOutputDir(unittest.TestCase):
             os.makedirs(cli_out)
             self.assertEqual(self._run_cli(['--run-dir', run_dir, '-o', cli_out]), 0)
             self.assertIn(f"{I100_RUN_ID}_run_summary.csv", os.listdir(cli_out))
+
+
+    def _libraries_csv(self, out_dir):
+        demux_id = f"{I100_RUN_ID}-DEMUX-1"
+        path = os.path.join(out_dir, 'demultiplexings', demux_id, f"{demux_id}_sequenced_libraries.csv")
+        with open(path) as f:
+            return {row['library_id']: row for row in csv.DictReader(f)}
+
+    def test_fastq_stats_default_and_opt_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = make_i100_run(os.path.join(tmp, 'runs'))
+
+            with_stats = os.path.join(tmp, 'with_stats')
+            self.assertEqual(self._run_cli(['--run-dir', run_dir, '-o', with_stats, '--fastq-stats-processes', '1']), 0)
+            libs = self._libraries_csv(with_stats)
+            self.assertEqual(libs['TEST-001']['num_reads'], '6')
+            self.assertEqual(libs['TEST-001']['q30_percent'], '100.0')
+            self.assertNotEqual(libs['TEST-001']['fastq_md5_r1'], '')
+
+            without_stats = os.path.join(tmp, 'without_stats')
+            self.assertEqual(self._run_cli(['--run-dir', run_dir, '-o', without_stats, '--no-fastq-stats']), 0)
+            libs = self._libraries_csv(without_stats)
+            self.assertEqual(libs['TEST-001']['num_reads'], '')
+            # FASTQ filenames are still recorded without stats
+            self.assertEqual(libs['TEST-001']['fastq_filename_r1'], 'TEST-001_S1_L001_R1_001.fastq.gz')
 
 
 if __name__ == '__main__':

@@ -111,6 +111,30 @@ def get_demultiplexing_num(run_id, demultiplexing_output_dir, instrument_model):
     return demultiplexing_num
 
 
+def _get_first_dragen_start(dragen_events_path) -> Optional[str]:
+    """
+    Get the time of the first `DRAGEN START` event from a DRAGEN events CSV (columns: time,label).
+
+    DRAGEN may be started more than once per analysis (e.g. on the i100: once for BCL
+    conversion, then again for FASTQC), so the first one marks the start of demultiplexing.
+
+    :param dragen_events_path: Path to the DRAGEN events CSV
+    :type dragen_events_path: str
+    :return: Timestamp as written in the file (e.g. `2026-12-05 04:14:30`), or None if not found.
+    :rtype: Optional[str]
+    """
+    if not os.path.exists(dragen_events_path):
+        return None
+    try:
+        with open(dragen_events_path, 'r') as f:
+            for row in csv.DictReader(f):
+                if (row.get('label') or '').strip() == 'DRAGEN START':
+                    return (row.get('time') or '').strip() or None
+    except (OSError, csv.Error) as e:
+        logging.warning(json.dumps({'event_type': 'dragen_events_unreadable', 'path': str(dragen_events_path), 'error': str(e)}))
+    return None
+
+
 def get_demultiplexing_start_timestamp(run_id:str, demultiplexing_output_dir: Path, instrument_model: str) -> Optional[str]:
     """
     Get a timestamp for when the demultiplexing was started.
@@ -126,14 +150,11 @@ def get_demultiplexing_start_timestamp(run_id:str, demultiplexing_output_dir: Pa
     """
     demultiplexing_start_timestamp = None
     if instrument_model == 'NEXTSEQ':
-        dmx_dragen_events_path = os.path.join(demultiplexing_output_dir, 'Data', 'dmx_dragen_events.csv')
-        if os.path.exists(dmx_dragen_events_path):
-            with open(dmx_dragen_events_path, 'r') as f:
-                reader = csv.DictReader(f)
-                for row in reader:
-                    if row['label'] == 'DRAGEN START':
-                        demultiplexing_start_timestamp = row['time']
-
+        dragen_events_path = os.path.join(demultiplexing_output_dir, 'Data', 'dmx_dragen_events.csv')
+        demultiplexing_start_timestamp = _get_first_dragen_start(dragen_events_path)
+    elif instrument_model == 'MISEQ_I100':
+        dragen_events_path = os.path.join(demultiplexing_output_dir, 'Data', 'logs', 'dragen_events.csv')
+        demultiplexing_start_timestamp = _get_first_dragen_start(dragen_events_path)
     elif instrument_model == 'MISEQ':
         pass
 

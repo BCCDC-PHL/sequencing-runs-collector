@@ -11,6 +11,8 @@ import sequencing_runs_collector.config
 import sequencing_runs_collector.core as core
 from sequencing_runs_collector.__main__ import LOG_FORMAT
 
+DEFAULT_FASTQ_STATS_PROCESSES = 4
+
 
 def _json_default(obj):
     if isinstance(obj, (datetime.datetime, datetime.date)):
@@ -21,13 +23,19 @@ def _json_default(obj):
 def main():
     parser = argparse.ArgumentParser(description="Collect a single sequencing run.")
     parser.add_argument('-c', '--config', help="Config file. Optional: provides output_directory (if --output-dir isn't given), "
-                        "FASTQ stats settings and project ID translation.")
+                        "the default number of FASTQ stats processes, and project ID translation.")
     parser.add_argument('--log-level')
     parser.add_argument('--dry-run', action='store_true', help="Collect the run and print it as JSON to stdout. Nothing is written.")
     parser.add_argument('--run-dir', required=True)
     parser.add_argument('-o', '--output-dir', help="Write this run's CSVs directly into this directory (created if needed; "
                         "must be empty if it exists). Without it, output goes to <output_directory>/<illumina|nanopore>/<run_id>/ "
                         "from the config, as the collector daemon does.")
+    parser.add_argument('--no-fastq-stats', action='store_true',
+                        help="Skip per-library FASTQ stats (read/base counts, Q30, md5, file size). "
+                        "They're collected by default, which reads every FASTQ in the run.")
+    parser.add_argument('--fastq-stats-processes', type=int,
+                        help="Number of FASTQ files to process in parallel. Default: the config's "
+                        f"num_fastq_stats_collection_processes, or {DEFAULT_FASTQ_STATS_PROCESSES}.")
     args = parser.parse_args()
 
     try:
@@ -53,6 +61,16 @@ def main():
             sys.exit(1)
     elif not (args.dry_run or args.output_dir):
         parser.error("--config is required unless --dry-run or --output-dir is used")
+
+    # Unlike the daemon, single-run collection always collects FASTQ stats unless
+    # opted out, regardless of the config's collect_fastq_stats setting.
+    config['collect_fastq_stats'] = not args.no_fastq_stats
+    if args.fastq_stats_processes is not None:
+        if args.fastq_stats_processes < 1:
+            parser.error("--fastq-stats-processes must be at least 1")
+        config['num_fastq_stats_collection_processes'] = args.fastq_stats_processes
+    else:
+        config.setdefault('num_fastq_stats_collection_processes', DEFAULT_FASTQ_STATS_PROCESSES)
 
     if not args.dry_run and not args.output_dir and 'output_directory' not in config:
         logging.error(json.dumps({"event_type": "missing_config_key", "key": "output_directory"}))
