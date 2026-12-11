@@ -57,3 +57,5 @@ def parse_report_json(report_json_path: Path):
     report_json = None
     with open(report_json_path, 'r') as f:
         report_json = json.load(f)
+
+    return report_json

@@ -124,8 +124,12 @@ def _parse_data_section_miseq_v1(samplesheet_path):
             else:
                 break
           
-        data_header = [x.lower() for x in next(f).strip().split(',')]
-      
+        header_line = next(f, None)
+        if header_line is None:
+            # No [Data] section, or nothing after it.
+            return data
+        data_header = [x.lower() for x in header_line.strip().split(',')]
+
         for line in f:
             if not all([x == '' for x in line.strip().split(',')]):
                 data_line = {}
@@ -167,7 +171,7 @@ def _parse_samplesheet_miseq_v1(samplesheet_path: str):
     try:
         jsonschema.validate(instance=samplesheet, schema=schema)
     except jsonschema.ValidationError as e:
-        logging.error({"event_type": "samplesheet_validation_failed", "samplesheet_path": samplesheet_path, "schema_path": schema_path})
+        logging.error(json.dumps({"event_type": "samplesheet_validation_failed", "samplesheet_path": str(samplesheet_path), "schema_path": schema_path, "error": e.message}))
 
     return samplesheet
 
@@ -188,7 +192,7 @@ def _parse_samplesheet_miseq_v2(samplesheet_path: str):
     try:
         jsonschema.validate(instance=samplesheet, schema=schema)
     except jsonschema.ValidationError as e:
-        logging.error({"event_type": "samplesheet_validation_failed", "samplesheet_path": samplesheet_path, "schema_path": schema_path})
+        logging.error(json.dumps({"event_type": "samplesheet_validation_failed", "samplesheet_path": str(samplesheet_path), "schema_path": schema_path, "error": e.message}))
 
     return samplesheet
 
@@ -295,14 +299,14 @@ def _parse_bclconvert_settings_section_nextseq_v1(samplesheet_path):
     for line in bclconvert_settings_lines:
         bclconvert_settings_key = util.camel_to_snake(line.split(',')[0])
 
-    if len(line.split(',')) > 1:
-        bclconvert_settings_value = line.split(',')[1]
-    else:
-        bclconvert_settings_value = ""
+        if len(line.split(',')) > 1:
+            bclconvert_settings_value = line.split(',')[1]
+        else:
+            bclconvert_settings_value = ""
 
-    if bclconvert_settings_key != "":
-        bclconvert_settings[bclconvert_settings_key] = bclconvert_settings_value
-              
+        if bclconvert_settings_key != "":
+            bclconvert_settings[bclconvert_settings_key] = bclconvert_settings_value
+
     return bclconvert_settings
 
 
@@ -318,14 +322,19 @@ def _parse_bclconvert_data_section_nextseq_v1(samplesheet_path):
         for line in f:
             if line.strip().startswith('[Cloud_Settings]') or line.strip().rstrip(',') == "":
                 break
-            bclconvert_data_lines.append(line.strip().rstrip(','))
+            # Don't strip trailing commas here: they represent empty trailing
+            # fields (e.g. a blank Index2 on single-index runs).
+            bclconvert_data_lines.append(line.strip())
 
-    bclconvert_data_keys = [util.camel_to_snake(x) for x in bclconvert_data_lines[0].split(',')]
+    if not bclconvert_data_lines:
+        return bclconvert_data
+
+    bclconvert_data_keys = [util.camel_to_snake(x) for x in bclconvert_data_lines[0].rstrip(',').split(',')]
     for line in bclconvert_data_lines[1:]:
         d = {}
         values = line.split(',')
         for idx, key in enumerate(bclconvert_data_keys):
-            d[key] = values[idx]
+            d[key] = values[idx] if idx < len(values) else ""
         bclconvert_data.append(d)
 
     return bclconvert_data
@@ -467,6 +476,8 @@ def samplesheet_to_sequenced_libraries(parsed_samplesheet, instrument_model):
     """
     """
     sequenced_libraries = []
+    if not parsed_samplesheet:
+        return sequenced_libraries
     if instrument_model == 'MISEQ':
         if 'data' in parsed_samplesheet:
             for data_record in parsed_samplesheet['data']:
@@ -482,19 +493,23 @@ def samplesheet_to_sequenced_libraries(parsed_samplesheet, instrument_model):
                 # If one of 'sample_id' or 'sample_name' is blank and the other isn't then we take the non-blank one
                 #
                 # Otherwise we take the 'sample_name'
+                sample_id = data_record.get('sample_id', '') or ''
+                sample_name = data_record.get('sample_name', '') or ''
                 if 'sample_name' in data_record:
-                    if re.match("S\\d+$", data_record['sample_id']) and not re.match("S\\d+$", data_record['sample_name']):
-                        sequenced_library['library_id'] = data_record['sample_name']
-                    elif re.match("S\\d+$", data_record['sample_name']) and not re.match("S\\d+$", data_record['sample_id']):
-                        sequenced_library['library_id'] = data_record['sample_id']
-                    elif data_record['sample_id'] == '' and data_record['sample_name'] != '':
-                        sequenced_library['library_id'] = data_record['sample_name']
-                    elif data_record['sample_name'] == '' and data_record['sample_id'] != '':
-                        sequenced_library['library_id'] = data_record['sample_id']
+                    if re.match("S\\d+$", sample_id) and not re.match("S\\d+$", sample_name):
+                        sequenced_library['library_id'] = sample_name
+                    elif re.match("S\\d+$", sample_name) and not re.match("S\\d+$", sample_id):
+                        sequenced_library['library_id'] = sample_id
+                    elif sample_id == '' and sample_name != '':
+                        sequenced_library['library_id'] = sample_name
+                    elif sample_name == '' and sample_id != '':
+                        sequenced_library['library_id'] = sample_id
                     else:
-                        sequenced_library['library_id'] = data_record['sample_name']
+                        sequenced_library['library_id'] = sample_name
                 else:
-                    sequenced_library['library_id'] = data_record['sample_id']
+                    sequenced_library['library_id'] = sample_id
+                if sequenced_library['library_id'] == '':
+                    continue
                 sequenced_library['library_id'] = sequenced_library['library_id'].replace('_', '-')
                 sequenced_library['project_id_samplesheet'] = data_record.get('sample_project', None)
                 sequenced_library['index'] = data_record.get('index', None)
@@ -511,9 +526,11 @@ def samplesheet_to_sequenced_libraries(parsed_samplesheet, instrument_model):
                     'index': None,
                     'index2': None,
                 }
-                sequenced_library['library_id'] = bclconvert_record['sample_id']
-                sequenced_library['index'] = bclconvert_record['index']
-                sequenced_library['index2'] = bclconvert_record['index2']
+                sequenced_library['library_id'] = bclconvert_record.get('sample_id', None)
+                if not sequenced_library['library_id']:
+                    continue
+                sequenced_library['index'] = bclconvert_record.get('index', None)
+                sequenced_library['index2'] = bclconvert_record.get('index2', None) or None
                 sequenced_libraries_by_library_id[sequenced_library['library_id']] = sequenced_library
         if 'cloud_data' in parsed_samplesheet:
             for cloud_data_record in parsed_samplesheet['cloud_data']:

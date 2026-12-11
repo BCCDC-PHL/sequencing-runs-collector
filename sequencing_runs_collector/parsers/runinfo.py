@@ -15,11 +15,13 @@ def parse_runinfo_miseq_v1(runinfo_path):
     """
     runinfo = {}
     doc = None
-    with open(runinfo_path) as f:
-        doc = xmltodict.parse(f.read(), process_namespaces=True)
+    try:
+        with open(runinfo_path) as f:
+            doc = xmltodict.parse(f.read(), process_namespaces=True)
+    except Exception as e:
+        logging.error(json.dumps({'event_type': 'invalid_runinfo', 'runinfo_path': str(runinfo_path), 'error': str(e)}))
 
     if doc is not None:
-        run_datetime_str = doc["RunInfo"]["Run"]["Date"]
         reads = []
         runinfo_reads = doc["RunInfo"]["Run"]["Reads"]["Read"]
         # When the runinfo file has only one read, it is a dict, not a list
@@ -58,14 +60,13 @@ def parse_runinfo_nextseq_v1(runinfo_path):
     """
     runinfo = {}
     doc = None
-    with open(runinfo_path) as f:
-        try:
+    try:
+        with open(runinfo_path) as f:
             doc = xmltodict.parse(f.read(), process_namespaces=True)
-        except Exception as e:
-            logging.error(json.dumps({'event_type': 'invalid_runinfo', 'runinfo_path': runinfo_path, 'error': str(e)}))
+    except Exception as e:
+        logging.error(json.dumps({'event_type': 'invalid_runinfo', 'runinfo_path': str(runinfo_path), 'error': str(e)}))
 
     if doc is not None:
-        run_datetime_str = doc["RunInfo"]["Run"]["Date"]
         reads = []
         runinfo_reads = doc["RunInfo"]["Run"]["Reads"]["Read"]
         # When the runinfo file has only one read, it is a dict, not a list
