@@ -459,7 +459,12 @@ def get_sequenced_libraries_from_samplesheet(samplesheet, instrument_model, demu
             'fastq_dir': os.path.abspath(fastq_dir),
             'num_fastq_stats_inputs': len(get_fastq_stats_inputs)
         }))
-        with multiprocessing.Pool(processes=num_fastq_stats_processes) as pool:
+        # Pin the start method: Python 3.14 changed the Linux default to
+        # 'forkserver', which keeps a socket in a pymp-* dir under $TMPDIR
+        # whose cleanup at exit can fail (e.g. on network filesystems).
+        # 'spawn' needs no temp dir and behaves the same on every platform.
+        mp_context = multiprocessing.get_context('spawn')
+        with mp_context.Pool(processes=num_fastq_stats_processes) as pool:
             fastq_stats = pool.starmap(get_fastq_stats, [(input['fastq_path'], input['library_id'], input['read_type']) for input in get_fastq_stats_inputs])
         timestamp_collect_fastq_stats_complete = datetime.datetime.now()
         logging.info(json.dumps({
