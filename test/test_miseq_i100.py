@@ -189,37 +189,46 @@ class TestCollectSingleRunOutputDir(unittest.TestCase):
                 found.add(os.path.relpath(os.path.join(dirpath, filename), root))
         return found
 
-    def test_output_dir_matches_daemon_layout(self):
+    def _run_cli(self, argv):
         import sys
         from unittest import mock
         import sequencing_runs_collector.collect_single_run as collect_single_run
+        with mock.patch.object(sys, 'argv', ['collect-single-run'] + argv):
+            with self.assertRaises(SystemExit) as exit_info:
+                collect_single_run.main()
+        return exit_info.exception.code
 
+    def test_output_dir_gets_run_files_directly(self):
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = make_i100_run(os.path.join(tmp, 'runs'))
             run = {'run_id': I100_RUN_ID, 'instrument_type': 'ILLUMINA', 'instrument_model': 'MISEQ_I100', 'run_dir': run_dir}
 
             daemon_out = os.path.join(tmp, 'daemon_out')
             self.assertTrue(core.collect_and_write_run({'output_directory': daemon_out}, run))
+            daemon_run_out = os.path.join(daemon_out, 'illumina', I100_RUN_ID)
 
-            cli_out = os.path.join(tmp, 'cli_out')  # doesn't exist yet: should be created
-            argv = ['collect-single-run', '--run-dir', run_dir, '--output-dir', cli_out]
-            with mock.patch.object(sys, 'argv', argv):
-                with self.assertRaises(SystemExit) as exit_info:
-                    collect_single_run.main()
-            self.assertEqual(exit_info.exception.code, 0)
+            cli_out = os.path.join(tmp, 'new', 'cli_out')  # doesn't exist yet: should be created
+            self.assertEqual(self._run_cli(['--run-dir', run_dir, '--output-dir', cli_out]), 0)
 
+            # Same files as the daemon's per-run folder, but directly in the given dir.
             cli_files = self._relative_files(cli_out)
-            self.assertIn(os.path.join('illumina', I100_RUN_ID, f"{I100_RUN_ID}_run_summary.csv"), cli_files)
-            self.assertEqual(cli_files, self._relative_files(daemon_out))
+            self.assertIn(f"{I100_RUN_ID}_run_summary.csv", cli_files)
+            self.assertEqual(cli_files, self._relative_files(daemon_run_out))
             for rel in cli_files:
-                with open(os.path.join(cli_out, rel)) as a, open(os.path.join(daemon_out, rel)) as b:
+                with open(os.path.join(cli_out, rel)) as a, open(os.path.join(daemon_run_out, rel)) as b:
                     self.assertEqual(a.read(), b.read(), rel)
+            self.assertEqual(os.listdir(os.path.dirname(cli_out)), ['cli_out'])  # no leftover tmp dir
 
-            # Running again into the same output dir doesn't overwrite the existing run.
-            with mock.patch.object(sys, 'argv', argv):
-                with self.assertRaises(SystemExit) as exit_info:
-                    collect_single_run.main()
-            self.assertEqual(exit_info.exception.code, 1)
+            # A non-empty output dir is refused (nothing overwritten).
+            self.assertEqual(self._run_cli(['--run-dir', run_dir, '--output-dir', cli_out]), 1)
+
+    def test_existing_empty_output_dir_is_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = make_i100_run(os.path.join(tmp, 'runs'))
+            cli_out = os.path.join(tmp, 'empty_out')
+            os.makedirs(cli_out)
+            self.assertEqual(self._run_cli(['--run-dir', run_dir, '-o', cli_out]), 0)
+            self.assertIn(f"{I100_RUN_ID}_run_summary.csv", os.listdir(cli_out))
 
 
 if __name__ == '__main__':

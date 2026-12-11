@@ -20,12 +20,14 @@ def _json_default(obj):
 
 def main():
     parser = argparse.ArgumentParser(description="Collect a single sequencing run.")
-    parser.add_argument('-c', '--config', help="Config file. Required unless --dry-run or --output-dir is used.")
+    parser.add_argument('-c', '--config', help="Config file. Optional: provides output_directory (if --output-dir isn't given), "
+                        "FASTQ stats settings and project ID translation.")
     parser.add_argument('--log-level')
     parser.add_argument('--dry-run', action='store_true', help="Collect the run and print it as JSON to stdout. Nothing is written.")
     parser.add_argument('--run-dir', required=True)
-    parser.add_argument('-o', '--output-dir', help="Write output here instead of the config's 'output_directory'. "
-                        "Output goes to <output-dir>/<illumina|nanopore>/<run_id>/, the same layout the collector daemon writes.")
+    parser.add_argument('-o', '--output-dir', help="Write this run's CSVs directly into this directory (created if needed; "
+                        "must be empty if it exists). Without it, output goes to <output_directory>/<illumina|nanopore>/<run_id>/ "
+                        "from the config, as the collector daemon does.")
     args = parser.parse_args()
 
     try:
@@ -52,10 +54,7 @@ def main():
     elif not (args.dry_run or args.output_dir):
         parser.error("--config is required unless --dry-run or --output-dir is used")
 
-    if args.output_dir:
-        config['output_directory'] = os.path.abspath(args.output_dir)
-
-    if not args.dry_run and 'output_directory' not in config:
+    if not args.dry_run and not args.output_dir and 'output_directory' not in config:
         logging.error(json.dumps({"event_type": "missing_config_key", "key": "output_directory"}))
         sys.exit(1)
 
@@ -87,7 +86,7 @@ def main():
         sys.stdout.write('\n')
         return
 
-    succeeded = core.collect_and_write_run(config, run)
+    succeeded = core.collect_and_write_run(config, run, run_output_dir=args.output_dir)
     sys.exit(0 if succeeded else 1)
 
 

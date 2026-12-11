@@ -406,7 +406,7 @@ def write_collected_nanopore_run(collected_run: dict, run_output_path: Path):
         writer.writerow(collected_run)
 
 
-def collect_and_write_run(config: dict, run: dict) -> bool:
+def collect_and_write_run(config: dict, run: dict, run_output_dir: Optional[str] = None) -> bool:
     """
     Collect a single run and write its output files.
 
@@ -422,6 +422,11 @@ def collect_and_write_run(config: dict, run: dict) -> bool:
     :type config: dict[str, object]
     :param run: Run info. Keys: [run_id, instrument_type, instrument_model, run_dir]
     :type run: dict[str, object]
+    :param run_output_dir: Exact directory to write this run's output into. If not given,
+                           output goes to `<output_directory>/<illumina|nanopore>/<run_id>`,
+                           as used by the collector daemon. Either way, an existing non-empty
+                           directory is never overwritten.
+    :type run_output_dir: Optional[str]
     :return: True if the run was collected and written, False otherwise.
     :rtype: bool
     """
@@ -435,8 +440,19 @@ def collect_and_write_run(config: dict, run: dict) -> bool:
         logging.error(json.dumps({'event_type': 'unsupported_instrument_type', 'sequencing_run_id': run_id, 'instrument_type': instrument_type}))
         return False
 
-    run_output_dir = os.path.join(str(config['output_directory']), subdir, str(run_id))
-    tmp_output_dir = os.path.join(str(config['output_directory']), subdir, '.' + str(run_id) + '.tmp')
+    if run_output_dir is None:
+        run_output_dir = os.path.join(str(config['output_directory']), subdir, str(run_id))
+    run_output_dir = os.path.abspath(run_output_dir)
+    tmp_output_dir = os.path.join(os.path.dirname(run_output_dir), '.' + os.path.basename(run_output_dir) + '.tmp')
+
+    # Check before collecting, since collection (esp. FASTQ stats) can take a while.
+    if os.path.isdir(run_output_dir) and os.listdir(run_output_dir):
+        logging.error(json.dumps({
+            'event_type': 'output_dir_not_empty',
+            'sequencing_run_id': run_id,
+            'output_dir': run_output_dir,
+        }))
+        return False
 
     timestamp_collect_run_start = datetime.datetime.now()
     logging.info(json.dumps({
@@ -454,6 +470,9 @@ def collect_and_write_run(config: dict, run: dict) -> bool:
             shutil.rmtree(tmp_output_dir)
         os.makedirs(tmp_output_dir)
         write(collected_run, Path(tmp_output_dir))
+        if os.path.isdir(run_output_dir):
+            # Already checked to be empty above; a pre-created empty dir is fine.
+            os.rmdir(run_output_dir)
         os.rename(tmp_output_dir, run_output_dir)
     except Exception as e:
         logging.error(json.dumps({
