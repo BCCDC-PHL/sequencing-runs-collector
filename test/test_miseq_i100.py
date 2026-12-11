@@ -181,5 +181,46 @@ class TestI100Collection(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(run_out, f"{I100_RUN_ID}_run_summary.csv")))
 
 
+class TestCollectSingleRunOutputDir(unittest.TestCase):
+    def _relative_files(self, root):
+        found = set()
+        for dirpath, _, filenames in os.walk(root):
+            for filename in filenames:
+                found.add(os.path.relpath(os.path.join(dirpath, filename), root))
+        return found
+
+    def test_output_dir_matches_daemon_layout(self):
+        import sys
+        from unittest import mock
+        import sequencing_runs_collector.collect_single_run as collect_single_run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = make_i100_run(os.path.join(tmp, 'runs'))
+            run = {'run_id': I100_RUN_ID, 'instrument_type': 'ILLUMINA', 'instrument_model': 'MISEQ_I100', 'run_dir': run_dir}
+
+            daemon_out = os.path.join(tmp, 'daemon_out')
+            self.assertTrue(core.collect_and_write_run({'output_directory': daemon_out}, run))
+
+            cli_out = os.path.join(tmp, 'cli_out')  # doesn't exist yet: should be created
+            argv = ['collect-single-run', '--run-dir', run_dir, '--output-dir', cli_out]
+            with mock.patch.object(sys, 'argv', argv):
+                with self.assertRaises(SystemExit) as exit_info:
+                    collect_single_run.main()
+            self.assertEqual(exit_info.exception.code, 0)
+
+            cli_files = self._relative_files(cli_out)
+            self.assertIn(os.path.join('illumina', I100_RUN_ID, f"{I100_RUN_ID}_run_summary.csv"), cli_files)
+            self.assertEqual(cli_files, self._relative_files(daemon_out))
+            for rel in cli_files:
+                with open(os.path.join(cli_out, rel)) as a, open(os.path.join(daemon_out, rel)) as b:
+                    self.assertEqual(a.read(), b.read(), rel)
+
+            # Running again into the same output dir doesn't overwrite the existing run.
+            with mock.patch.object(sys, 'argv', argv):
+                with self.assertRaises(SystemExit) as exit_info:
+                    collect_single_run.main()
+            self.assertEqual(exit_info.exception.code, 1)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -20,10 +20,12 @@ def _json_default(obj):
 
 def main():
     parser = argparse.ArgumentParser(description="Collect a single sequencing run.")
-    parser.add_argument('-c', '--config', help="Config file. Required unless --dry-run is used.")
+    parser.add_argument('-c', '--config', help="Config file. Required unless --dry-run or --output-dir is used.")
     parser.add_argument('--log-level')
     parser.add_argument('--dry-run', action='store_true', help="Collect the run and print it as JSON to stdout. Nothing is written.")
     parser.add_argument('--run-dir', required=True)
+    parser.add_argument('-o', '--output-dir', help="Write output here instead of the config's 'output_directory'. "
+                        "Output goes to <output-dir>/<illumina|nanopore>/<run_id>/, the same layout the collector daemon writes.")
     args = parser.parse_args()
 
     try:
@@ -47,8 +49,11 @@ def main():
         except (OSError, ValueError) as e:
             logging.error(json.dumps({"event_type": "load_config_failed", "config_file": os.path.abspath(args.config), "error": str(e)}))
             sys.exit(1)
-    elif not args.dry_run:
-        parser.error("--config is required unless --dry-run is used")
+    elif not (args.dry_run or args.output_dir):
+        parser.error("--config is required unless --dry-run or --output-dir is used")
+
+    if args.output_dir:
+        config['output_directory'] = os.path.abspath(args.output_dir)
 
     if not args.dry_run and 'output_directory' not in config:
         logging.error(json.dumps({"event_type": "missing_config_key", "key": "output_directory"}))
