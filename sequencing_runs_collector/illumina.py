@@ -1,6 +1,7 @@
 import csv
 import datetime
 import glob
+import gzip
 import json
 import hashlib
 import logging
@@ -20,6 +21,8 @@ import sequencing_runs_collector.parsers.samplesheet as samplesheet_parser
 
 MISEQ_RUN_ID_REGEX = "\\d{6}_M\\d{5}_\\d+_\\d{9}-[A-Z0-9]{5}"
 NEXTSEQ_RUN_ID_REGEX = "\\d{6}_VH\\d{5}_\\d+_[A-Z0-9]{9}"
+# e.g. 20261208_SH01373_0012_ASC2249259-SC3
+MISEQ_I100_RUN_ID_REGEX = "\\d{8}_SH\\d{5}_\\d+_[A-Z0-9]+-[A-Z0-9]+"
 
 def get_illumina_interop_summary(run_dir):
     """
@@ -50,9 +53,9 @@ def find_demultiplexing_output_dirs(run_dir, instrument_model):
     """
     """
     demultiplexing_output_dirs = []
-    if instrument_model == 'NEXTSEQ':
+    if instrument_model in ('NEXTSEQ', 'MISEQ_I100'):
         analysis_dirs = glob.glob(os.path.join(run_dir, 'Analysis', '*'))
-        demultiplexing_output_dirs = analysis_dirs
+        demultiplexing_output_dirs = sorted(d for d in analysis_dirs if os.path.isdir(d))
     elif instrument_model == 'MISEQ':
         alignment_dirs = glob.glob(os.path.join(run_dir, 'Alignment_*'))
         # The 'new' MiSeq output directory structure outputs
@@ -79,13 +82,13 @@ def get_demultiplexing_num(run_id, demultiplexing_output_dir, instrument_model):
     :type run_id: str
     :param demultiplexing_output_dir: Demultiplexing output directory
     :type demultiplexing_output_dir: str
-    :param instrument_model: Instrument model ("MISEQ" or "NEXTSEQ")
+    :param instrument_model: Instrument model ("MISEQ", "NEXTSEQ" or "MISEQ_I100")
     :type instrument_model: str
     :return: Demultiplexing Num
     :rtype: int
     """
     demultiplexing_num = None
-    if instrument_model == 'NEXTSEQ':
+    if instrument_model in ('NEXTSEQ', 'MISEQ_I100'):
         demultiplexing_output_dir_basename = os.path.basename(demultiplexing_output_dir)
         try:
             demultiplexing_num = int(demultiplexing_output_dir_basename)
@@ -108,6 +111,30 @@ def get_demultiplexing_num(run_id, demultiplexing_output_dir, instrument_model):
     return demultiplexing_num
 
 
+def _get_first_dragen_start(dragen_events_path) -> Optional[str]:
+    """
+    Get the time of the first `DRAGEN START` event from a DRAGEN events CSV (columns: time,label).
+
+    DRAGEN may be started more than once per analysis (e.g. on the i100: once for BCL
+    conversion, then again for FASTQC), so the first one marks the start of demultiplexing.
+
+    :param dragen_events_path: Path to the DRAGEN events CSV
+    :type dragen_events_path: str
+    :return: Timestamp as written in the file (e.g. `2026-12-05 04:14:30`), or None if not found.
+    :rtype: Optional[str]
+    """
+    if not os.path.exists(dragen_events_path):
+        return None
+    try:
+        with open(dragen_events_path, 'r') as f:
+            for row in csv.DictReader(f):
+                if (row.get('label') or '').strip() == 'DRAGEN START':
+                    return (row.get('time') or '').strip() or None
+    except (OSError, csv.Error) as e:
+        logging.warning(json.dumps({'event_type': 'dragen_events_unreadable', 'path': str(dragen_events_path), 'error': str(e)}))
+    return None
+
+
 def get_demultiplexing_start_timestamp(run_id:str, demultiplexing_output_dir: Path, instrument_model: str) -> Optional[str]:
     """
     Get a timestamp for when the demultiplexing was started.
@@ -116,21 +143,18 @@ def get_demultiplexing_start_timestamp(run_id:str, demultiplexing_output_dir: Pa
     :type run_id: str
     :param demultiplexing_output_dir: Demultiplexing output directory
     :type demultiplexing_output_dir: str
-    :param instrument_model: Instrument model ("MISEQ" or "NEXTSEQ")
+    :param instrument_model: Instrument model ("MISEQ", "NEXTSEQ" or "MISEQ_I100")
     :type instrument_model: str
     :return: Demultiplexing start timestamp
     :rtype: Optional[str]
     """
     demultiplexing_start_timestamp = None
     if instrument_model == 'NEXTSEQ':
-        dmx_dragen_events_path = os.path.join(demultiplexing_output_dir, 'Data', 'dmx_dragen_events.csv')
-        if os.path.exists(dmx_dragen_events_path):
-            with open(dmx_dragen_events_path, 'r') as f:
-                reader = csv.DictReader(f)
-                for row in reader:
-                    if row['label'] == 'DRAGEN START':
-                        demultiplexing_start_timestamp = row['time']
-
+        dragen_events_path = os.path.join(demultiplexing_output_dir, 'Data', 'dmx_dragen_events.csv')
+        demultiplexing_start_timestamp = _get_first_dragen_start(dragen_events_path)
+    elif instrument_model == 'MISEQ_I100':
+        dragen_events_path = os.path.join(demultiplexing_output_dir, 'Data', 'logs', 'dragen_events.csv')
+        demultiplexing_start_timestamp = _get_first_dragen_start(dragen_events_path)
     elif instrument_model == 'MISEQ':
         pass
 
@@ -143,13 +167,20 @@ def find_samplesheet(demultiplexing_output_dir, instrument_model):
 
     :param demultiplexing_output_dir: Demultiplexing output directory
     :type demultiplexing_output_dir: str
-    :param instrument_model: Instrument model ("MISEQ" or "NEXTSEQ")
+    :param instrument_model: Instrument model ("MISEQ", "NEXTSEQ" or "MISEQ_I100")
     :type instrument_model: str
     :return: Path to the SampleSheet, or None if not found.
     :rtype: str|None
     """
     samplesheet_path = None
-    if instrument_model == 'NEXTSEQ':
+    if instrument_model == 'MISEQ_I100':
+        # i100: Analysis/<n>/inputs/SampleSheet.csv
+        # (there's also a copy at the top level of the run dir, but the one under
+        # Analysis/<n> is the one used for that demultiplexing)
+        expected_samplesheet_path = os.path.join(demultiplexing_output_dir, 'inputs', 'SampleSheet.csv')
+        if os.path.exists(expected_samplesheet_path):
+            samplesheet_path = expected_samplesheet_path
+    elif instrument_model == 'NEXTSEQ':
         samplesheets = glob.glob(os.path.join(demultiplexing_output_dir, 'Data', 'SampleSheet*.csv'))
         if len(samplesheets) > 0:
             # There should be only one SampleSheet here.
@@ -166,6 +197,24 @@ def find_samplesheet(demultiplexing_output_dir, instrument_model):
                 samplesheet_path = expected_samplesheet_path
 
     return samplesheet_path
+
+
+def _fastq_is_empty(fastq_path) -> bool:
+    """
+    Check whether a (possibly gzipped) FASTQ file contains no data.
+
+    :param fastq_path: Path to FASTQ file
+    :type fastq_path: str
+    :return: True if the file decompresses to nothing (or only whitespace).
+    :rtype: bool
+    """
+    try:
+        opener = gzip.open if str(fastq_path).endswith('.gz') else open
+        with opener(fastq_path, 'rb') as f:
+            return f.read(1024).strip() == b''
+    except Exception:
+        # Corrupt/truncated gzip (zlib.error, EOFError, OSError, ...)
+        return False
 
 
 def get_fastq_stats(fastq_path, library_id, read_type="R1"):
@@ -201,13 +250,24 @@ def get_fastq_stats(fastq_path, library_id, read_type="R1"):
             num_reads += 1
             num_bases += len(seq)
     except Exception as e:
+        read_error = e
+    else:
+        read_error = None
+
+    if read_error is not None and _fastq_is_empty(fastq_path):
+        # pyfastx refuses files with no records, but an empty FASTQ is valid
+        # (e.g. a clean negative control): report it as 0 reads.
+        read_error = None
+        num_reads = num_bases = num_bases_over_q30 = num_bases_last_25 = num_bases_over_q30_last_25 = 0
+
+    if read_error is not None:
         # Truncated/corrupt gzip or malformed records. Don't let one bad file
         # take down the whole run (or the worker pool).
         logging.error(json.dumps({
             'event_type': 'fastq_stats_failed',
             'fastq_path': str(fastq_path),
             'library_id': library_id,
-            'error': str(e),
+            'error': str(read_error),
         }))
         return {
             'library_id': library_id,
@@ -294,7 +354,7 @@ def find_fastq_output_dir(demultiplexing_output_dir, instrument_model):
     Find the FASTQ output directory for a demultiplexing output directory.
     :param demultiplexing_output_dir: Demultiplexing output directory
     :type demultiplexing_output_dir: str
-    :param instrument_model: Instrument model ("MISEQ" or "NEXTSEQ")
+    :param instrument_model: Instrument model ("MISEQ", "NEXTSEQ" or "MISEQ_I100")
     :type instrument_model: str
     :return: Path to the FASTQ output directory, or None if not found.
     :rtype: str|None
@@ -303,6 +363,8 @@ def find_fastq_output_dir(demultiplexing_output_dir, instrument_model):
     fastq_dir = None
     if instrument_model == "NEXTSEQ":
         fastq_dir = os.path.join(demultiplexing_output_dir, 'Data', 'fastq')
+    elif instrument_model == "MISEQ_I100":
+        fastq_dir = os.path.join(demultiplexing_output_dir, 'Data', 'BCLConvert', 'fastq')
     elif instrument_model == "MISEQ":
         if os.path.basename(demultiplexing_output_dir) == "BaseCalls":
             fastq_dir = demultiplexing_output_dir
@@ -319,7 +381,7 @@ def get_sequenced_libraries_from_samplesheet(samplesheet, instrument_model, demu
 
     :param samplesheet: Samplesheet
     :type samplesheet: dict[str, object]
-    :param instrument_model: Instrument model ("MISEQ" or "NEXTSEQ")
+    :param instrument_model: Instrument model ("MISEQ", "NEXTSEQ" or "MISEQ_I100")
     :type instrument_model: str
     :param demultiplexing_output_dir: Demultiplexing output directory
     :type demultiplexing_output_dir: str
@@ -416,48 +478,29 @@ def get_sequenced_libraries_from_samplesheet(samplesheet, instrument_model, demu
             fastq_stats_by_library_id[library_id].update(fastq_stat.get('fastq_stats', {}).copy())
 
         for library_id, fastq_stats in fastq_stats_by_library_id.items():
-            required_keys = [
-                'num_reads_r1',
-                'num_reads_r2',
-                'num_bases_r1',
-                'num_bases_r2',
-                'q30_percent_r1',
-                'q30_percent_r2',
-                'q30_percent_last_25_bases_r1',
-                'q30_percent_last_25_bases_r2',
-            ]
-            all_keys_present = all(key in fastq_stats for key in required_keys)
-            
-            if all_keys_present:
-                all_keys_have_values = all(fastq_stats[key] is not None for key in required_keys)
-                if all_keys_have_values:
-                    num_bases_total = fastq_stats['num_bases_r1'] + fastq_stats['num_bases_r2']
-                    num_reads_total = fastq_stats['num_reads_r1'] + fastq_stats['num_reads_r2']
-                    q30_percent_r1 = fastq_stats['q30_percent_r1']
-                    q30_percent_r2 = fastq_stats['q30_percent_r2']
-                    num_q30_bases_r1 = round(fastq_stats['num_bases_r1'] * q30_percent_r1 / 100)
-                    num_q30_bases_r2 = round(fastq_stats['num_bases_r2'] * q30_percent_r2 / 100)
-                    num_q30_bases_total = num_q30_bases_r1 + num_q30_bases_r2
-                    q30_percent_total = round(num_q30_bases_total / num_bases_total * 100, 4)
-                    q30_percent_last_25_bases_r1 = fastq_stats['q30_percent_last_25_bases_r1']
-                    q30_percent_last_25_bases_r2 = fastq_stats['q30_percent_last_25_bases_r2']
-                    num_bases_last_25_r1 = fastq_stats['num_reads_r1'] * 25
-                    num_bases_last_25_r2 = fastq_stats['num_reads_r2'] * 25
+            num_reads_total = None
+            num_bases_total = None
+            q30_percent_total = None
+            q30_percent_last_25_bases_total = None
+
+            count_keys = ['num_reads_r1', 'num_reads_r2', 'num_bases_r1', 'num_bases_r2']
+            if all(fastq_stats.get(key) is not None for key in count_keys):
+                num_reads_total = fastq_stats['num_reads_r1'] + fastq_stats['num_reads_r2']
+                num_bases_total = fastq_stats['num_bases_r1'] + fastq_stats['num_bases_r2']
+
+                q30_keys = ['q30_percent_r1', 'q30_percent_r2', 'q30_percent_last_25_bases_r1', 'q30_percent_last_25_bases_r2']
+                if num_bases_total > 0 and all(fastq_stats.get(key) is not None for key in q30_keys):
+                    num_q30_bases_r1 = round(fastq_stats['num_bases_r1'] * fastq_stats['q30_percent_r1'] / 100)
+                    num_q30_bases_r2 = round(fastq_stats['num_bases_r2'] * fastq_stats['q30_percent_r2'] / 100)
+                    q30_percent_total = round((num_q30_bases_r1 + num_q30_bases_r2) / num_bases_total * 100, 4)
+
+                    num_bases_last_25_r1 = min(fastq_stats['num_bases_r1'], fastq_stats['num_reads_r1'] * 25)
+                    num_bases_last_25_r2 = min(fastq_stats['num_bases_r2'], fastq_stats['num_reads_r2'] * 25)
                     num_bases_last_25_total = num_bases_last_25_r1 + num_bases_last_25_r2
-                    num_q30_bases_last_25_r1 = round(num_bases_last_25_r1 * q30_percent_last_25_bases_r1 / 100)
-                    num_q30_bases_last_25_r2 = round(num_bases_last_25_r2 * q30_percent_last_25_bases_r2 / 100)
-                    num_q30_bases_last_25_total = num_q30_bases_last_25_r1 + num_q30_bases_last_25_r2
-                    q30_percent_last_25_bases_total = round(num_q30_bases_last_25_total / num_bases_last_25_total * 100, 4)
-                else:
-                    num_reads_total = None
-                    num_bases_total = None
-                    q30_percent_total = None
-                    q30_percent_last_25_bases_total = None
-            else:
-                num_reads_total = None
-                num_bases_total = None
-                q30_percent_total = None
-                q30_percent_last_25_bases_total = None
+                    num_q30_bases_last_25_r1 = round(num_bases_last_25_r1 * fastq_stats['q30_percent_last_25_bases_r1'] / 100)
+                    num_q30_bases_last_25_r2 = round(num_bases_last_25_r2 * fastq_stats['q30_percent_last_25_bases_r2'] / 100)
+                    q30_percent_last_25_bases_total = round((num_q30_bases_last_25_r1 + num_q30_bases_last_25_r2) / num_bases_last_25_total * 100, 4)
+
             fastq_stats_by_library_id[library_id]['num_reads'] = num_reads_total
             fastq_stats_by_library_id[library_id]['num_bases'] = num_bases_total
             fastq_stats_by_library_id[library_id]['q30_percent'] = q30_percent_total
@@ -499,7 +542,9 @@ def get_runinfo(run_dir):
     parsed_runinfo = {}
     if re.match(MISEQ_RUN_ID_REGEX, run_id):
         parsed_runinfo = runinfo.parse_runinfo_miseq_v1(runinfo_path)
-    elif re.match(NEXTSEQ_RUN_ID_REGEX, run_id):
+    elif re.match(NEXTSEQ_RUN_ID_REGEX, run_id) or re.match(MISEQ_I100_RUN_ID_REGEX, run_id):
+        # The i100 RunInfo.xml (Version 7) has the same Reads structure as the NextSeq's,
+        # but lists the index reads *before* R1/R2.
         parsed_runinfo = runinfo.parse_runinfo_nextseq_v1(runinfo_path)
 
     # Read numbers include index reads, so R2 is not always read 4
