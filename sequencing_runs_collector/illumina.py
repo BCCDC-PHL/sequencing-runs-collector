@@ -181,39 +181,46 @@ def get_fastq_stats(fastq_path, library_id, read_type="R1"):
     :return: FASTQ statistics keys: [num_reads, num_bases]
     :rtype: dict[str, object]
     """
-    try:
-        fq = pyfastx.Fastq(fastq_path, build_index=False)
-    except RuntimeError as e:
-        fastq_stats_summary = {
-            'library_id': library_id,
-            'read_type': read_type,
-            'stats': {
-                'num_reads_' + read_type.lower(): None,
-                'num_bases_' + read_type.lower(): None,
-                'q30_percent_' + read_type.lower(): None,
-                'q30_percent_last_25_bases_' + read_type.lower(): None,
-                'fastq_md5_' + read_type.lower(): None,
-                'fastq_file_size_mb' + read_type.lower(): None,
-            }
-        }
-        return fastq_stats_summary
-
+    suffix = read_type.lower()
     num_reads = 0
     num_bases = 0
     num_bases_over_q30 = 0
+    num_bases_last_25 = 0
     num_bases_over_q30_last_25 = 0
-    for name, seq, qual in fq:
-        for q in qual:
-            phred_quality = ord(q) - 33
-            if phred_quality >= 30:
-                num_bases_over_q30 += 1
-        for q in qual[-25:]:
-            phred_quality = ord(q) - 33
-            if phred_quality >= 30:
-                num_bases_over_q30_last_25 += 1
-            
-        num_reads += 1
-        num_bases += len(seq)
+    try:
+        fq = pyfastx.Fastq(fastq_path, build_index=False)
+        for name, seq, qual in fq:
+            for q in qual:
+                if ord(q) - 33 >= 30:
+                    num_bases_over_q30 += 1
+            last_25 = qual[-25:]
+            num_bases_last_25 += len(last_25)
+            for q in last_25:
+                if ord(q) - 33 >= 30:
+                    num_bases_over_q30_last_25 += 1
+            num_reads += 1
+            num_bases += len(seq)
+    except Exception as e:
+        # Truncated/corrupt gzip or malformed records. Don't let one bad file
+        # take down the whole run (or the worker pool).
+        logging.error(json.dumps({
+            'event_type': 'fastq_stats_failed',
+            'fastq_path': str(fastq_path),
+            'library_id': library_id,
+            'error': str(e),
+        }))
+        return {
+            'library_id': library_id,
+            'read_type': read_type,
+            'fastq_stats': {
+                'num_reads_' + suffix: None,
+                'num_bases_' + suffix: None,
+                'q30_percent_' + suffix: None,
+                'q30_percent_last_25_bases_' + suffix: None,
+                'fastq_md5_' + suffix: None,
+                'fastq_file_size_mb_' + suffix: None,
+            },
+        }
 
     file_size_bytes = os.path.getsize(fastq_path)
     try:
@@ -231,7 +238,7 @@ def get_fastq_stats(fastq_path, library_id, read_type="R1"):
     except (ZeroDivisionError, ValueError) as e:
         q30_percent = None
     try:
-        q30_percent_last_25_bases = round(num_bases_over_q30_last_25 / (25 * num_reads) * 100, 4)
+        q30_percent_last_25_bases = round(num_bases_over_q30_last_25 / num_bases_last_25 * 100, 4)
     except (ZeroDivisionError, ValueError) as e:
         q30_percent_last_25_bases = None
 
@@ -250,6 +257,36 @@ def get_fastq_stats(fastq_path, library_id, read_type="R1"):
     }
 
     return fastq_stats_summary
+
+
+def find_fastq_for_library(fastq_dir, library_id, read_type):
+    """
+    Find the FASTQ file for a library and read type in a bcl2fastq/BCL Convert output dir.
+
+    Filenames look like `<library_id>_S<n>_L001_R1_001.fastq.gz` (lane is optional).
+    We match the full pattern rather than a `<library_id>_*` glob so that a library
+    ID that is a prefix of another (e.g. `ABC` vs `ABC_2`) can't pick up the wrong file,
+    and so library IDs containing glob characters are handled correctly.
+
+    :param fastq_dir: Directory containing FASTQ files
+    :type fastq_dir: str
+    :param library_id: Library ID
+    :type library_id: str
+    :param read_type: "R1" or "R2"
+    :type read_type: str
+    :return: Path to the FASTQ file, or None if not found.
+    :rtype: Optional[str]
+    """
+    pattern = re.compile(re.escape(library_id) + r'_S\d+_(L\d{3}_)?' + re.escape(read_type) + r'_001\.fastq\.gz$')
+    try:
+        filenames = sorted(os.listdir(fastq_dir))
+    except OSError:
+        return None
+    for filename in filenames:
+        if pattern.match(filename):
+            return os.path.join(fastq_dir, filename)
+
+    return None
 
 
 def find_fastq_output_dir(demultiplexing_output_dir, instrument_model):
@@ -315,30 +352,24 @@ def get_sequenced_libraries_from_samplesheet(samplesheet, instrument_model, demu
             fastq_path_r2 = None
             fastq_filename_r2 = None
 
-            fastq_paths_r1 = glob.glob(os.path.join(fastq_dir, f"{library_id}_*_R1_*.fastq.gz"))
-            if len(fastq_paths_r1) > 0:
-                fastq_path_r1 = fastq_paths_r1[0]
+            fastq_path_r1 = find_fastq_for_library(fastq_dir, library_id, "R1")
+            if fastq_path_r1 is not None:
                 fastq_filename_r1 = os.path.basename(fastq_path_r1)
-                sample_number_match = re.search(r'_S(\d+)_', fastq_filename_r1)
+                sample_number_match = re.search(r'_S(\d+)_', fastq_filename_r1[len(library_id):])
                 if sample_number_match:
-                    try:
-                        sample_number = int(sample_number_match.group(1).replace('S', '').lstrip('0'))
-                    except ValueError as e:
-                        pass
+                    sample_number = int(sample_number_match.group(1))
                 libraries_by_library_id[library_id]['fastq_filename_r1'] = fastq_filename_r1
 
-            fastq_paths_r2 = glob.glob(os.path.join(fastq_dir, f"{library_id}_*_R2_*.fastq.gz"))
-            if len(fastq_paths_r2) > 0:
-                fastq_path_r2 = fastq_paths_r2[0]
+            fastq_path_r2 = find_fastq_for_library(fastq_dir, library_id, "R2")
+            if fastq_path_r2 is not None:
                 fastq_filename_r2 = os.path.basename(fastq_path_r2)
                 libraries_by_library_id[library_id]['fastq_filename_r2'] = fastq_filename_r2
-    
+
             libraries_by_library_id[library_id]['sample_number'] = sample_number
 
     # Collect fastq stats in parallel
     # TODO: This part should be factored out into a separate function.
-    if collect_fastq_stats:
-        pool = multiprocessing.Pool(processes=num_fastq_stats_processes)
+    if collect_fastq_stats and fastq_dir is not None and os.path.exists(fastq_dir):
         get_fastq_stats_inputs = []
         for library_id, library in libraries_by_library_id.items():
             if 'fastq_filename_r1' in library and library['fastq_filename_r1'] is not None:
@@ -366,9 +397,8 @@ def get_sequenced_libraries_from_samplesheet(samplesheet, instrument_model, demu
             'fastq_dir': os.path.abspath(fastq_dir),
             'num_fastq_stats_inputs': len(get_fastq_stats_inputs)
         }))
-        fastq_stats = pool.starmap(get_fastq_stats, [(input['fastq_path'], input['library_id'], input['read_type']) for input in get_fastq_stats_inputs])
-        pool.close()
-        pool.join()
+        with multiprocessing.Pool(processes=num_fastq_stats_processes) as pool:
+            fastq_stats = pool.starmap(get_fastq_stats, [(input['fastq_path'], input['library_id'], input['read_type']) for input in get_fastq_stats_inputs])
         timestamp_collect_fastq_stats_complete = datetime.datetime.now()
         logging.info(json.dumps({
             'event_type': 'collect_fastq_stats_complete',
@@ -460,26 +490,29 @@ def get_runinfo(run_dir):
         'num_cycles_r1': None,
         'num_cycles_r2': None,
     }
-    run_id = os.path.basename(run_dir)
+    run_id = os.path.basename(run_dir.rstrip('/'))
     runinfo_path = os.path.join(run_dir, 'RunInfo.xml')
+    if not os.path.exists(runinfo_path):
+        logging.warning(json.dumps({'event_type': 'runinfo_not_found', 'runinfo_path': runinfo_path}))
+        return run_info
+
+    parsed_runinfo = {}
     if re.match(MISEQ_RUN_ID_REGEX, run_id):
         parsed_runinfo = runinfo.parse_runinfo_miseq_v1(runinfo_path)
-        if 'reads' in parsed_runinfo:
-            for read in parsed_runinfo['reads']:
-                if not read['is_indexed_read']:
-                    if read['number'] == 1:
-                        run_info['num_cycles_r1'] = read['num_cycles']
-                    elif read['number'] == 4:
-                        run_info['num_cycles_r2'] = read['num_cycles']
-        
     elif re.match(NEXTSEQ_RUN_ID_REGEX, run_id):
         parsed_runinfo = runinfo.parse_runinfo_nextseq_v1(runinfo_path)
-        if 'reads' in parsed_runinfo:
-            for read in parsed_runinfo['reads']:
-                if not read['is_indexed_read']:
-                    if read['number'] == 1:
-                        run_info['num_cycles_r1'] = read['num_cycles']
-                    elif read['number'] == 4:
-                        run_info['num_cycles_r2'] = read['num_cycles']
+
+    # Read numbers include index reads, so R2 is not always read 4
+    # (e.g. read 3 on single-index runs, read 2 on runs with no index reads).
+    # Take the first and second non-index reads, in read-number order.
+    non_index_reads = [
+        read for read in parsed_runinfo.get('reads', [])
+        if read.get('is_indexed_read') is False and 'number' in read
+    ]
+    non_index_reads.sort(key=lambda read: read['number'])
+    if len(non_index_reads) > 0:
+        run_info['num_cycles_r1'] = non_index_reads[0].get('num_cycles')
+    if len(non_index_reads) > 1:
+        run_info['num_cycles_r2'] = non_index_reads[1].get('num_cycles')
 
     return run_info

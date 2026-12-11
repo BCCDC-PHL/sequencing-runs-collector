@@ -1,5 +1,36 @@
 import datetime
 import json
+import re
+
+from typing import Optional
+
+
+def _parse_minknow_timestamp(timestamp: Optional[str]) -> Optional[datetime.datetime]:
+    """
+    Parse a MinKNOW timestamp like `2024-01-02T03:04:05.123456789Z`.
+
+    MinKNOW reports nanosecond precision, which `datetime.fromisoformat` can't handle,
+    so fractional seconds are truncated to microseconds.
+
+    :param timestamp: Timestamp string
+    :type timestamp: Optional[str]
+    :return: Timezone-aware datetime, or None if it can't be parsed.
+    :rtype: Optional[datetime.datetime]
+    """
+    if not timestamp:
+        return None
+    ts = timestamp.strip()
+    if ts.endswith('Z'):
+        ts = ts[:-1] + '+00:00'
+    match = re.match(r'^(.*?\d{2}:\d{2}:\d{2})(?:\.(\d+))?(.*)$', ts)
+    if match:
+        base, fraction, tz = match.groups()
+        ts = base + ('.' + fraction[:6].ljust(6, '0') if fraction else '') + tz
+    try:
+        return datetime.datetime.fromisoformat(ts)
+    except ValueError:
+        return None
+
 
 def parse_final_summary(final_summary_path):
     """
@@ -21,6 +52,8 @@ def parse_final_summary(final_summary_path):
     final_summary = {}
     with open(final_summary_path, 'r') as f:
         for line in f:
+            if '=' not in line:
+                continue
             k, v = line.strip().split('=', 1)
             final_summary[k] = v
         for field in int_fields:
@@ -33,7 +66,8 @@ def parse_final_summary(final_summary_path):
 
         for field in bool_fields:
             try:
-                final_summary[field] = bool(final_summary[field])
+                # bool("False") is True, so compare the string explicitly.
+                final_summary[field] = final_summary[field].strip().lower() in ('true', '1', 'yes')
             except ValueError as e:
                 final_summary[field] = None
             except KeyError as e:
@@ -59,8 +93,7 @@ def parse_final_summary(final_summary_path):
         }
 
         for original_field, translated_field in field_translation.items():
-            final_summary[translated_field] = final_summary[original_field]
-            final_summary.pop(original_field)
+            final_summary[translated_field] = final_summary.pop(original_field, None)
 
     return final_summary
 
@@ -152,25 +185,8 @@ def collect_acquisition_runs_from_run_report(run_report):
                 else:
                     a['percent_bases_passed_filter'] = 0.0
 
-                # TODO: Clean up this timestamp parsing logic. This is a bit messy/flaky
-                start_time = acquisition['acquisition_run_info']['start_time']
-                if start_time and start_time.endswith('Z'):
-                    start_time_nanoseconds = start_time.split('.', 1)[1].rstrip('Z')
-                    start_time_microseconds = start_time_nanoseconds[0:6]
-                    start_time = start_time.split('.')[0] + '.' + start_time_microseconds + '+00:00'
-                    try:
-                        a['timestamp_acquisition_started'] = datetime.datetime.fromisoformat(start_time)
-                    except ValueError as e:
-                        pass
-                end_time = acquisition['acquisition_run_info']['end_time']
-                if end_time and end_time.endswith('Z'):
-                    end_time_nanoseconds = end_time.split('.', 1)[1].rstrip('Z')
-                    end_time_microseconds = end_time_nanoseconds[0:6]
-                    end_time = start_time.split('.')[0] +  '.' + end_time_microseconds + '+00:00'
-                    try:
-                        a['timestamp_acquisition_ended'] = datetime.datetime.fromisoformat(end_time)
-                    except ValueError as e:
-                        pass
+                a['timestamp_acquisition_started'] = _parse_minknow_timestamp(acquisition['acquisition_run_info'].get('start_time'))
+                a['timestamp_acquisition_ended'] = _parse_minknow_timestamp(acquisition['acquisition_run_info'].get('end_time'))
                 a['startup_state'] = acquisition['acquisition_run_info']['startup_state']
                 a['state'] = acquisition['acquisition_run_info']['state']
                 a['finishing_state'] = acquisition['acquisition_run_info']['finishing_state']

@@ -5,24 +5,26 @@ import datetime
 import json
 import logging
 import os
-import re
-import time
+import sys
 
 import sequencing_runs_collector.config
 import sequencing_runs_collector.core as core
-import sequencing_runs_collector.illumina as illumina
-import sequencing_runs_collector.nanopore as nanopore
+from sequencing_runs_collector.__main__ import LOG_FORMAT
+
+
+def _json_default(obj):
+    if isinstance(obj, (datetime.datetime, datetime.date)):
+        return obj.isoformat()
+    return str(obj)
+
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('-c', '--config')
+    parser = argparse.ArgumentParser(description="Collect a single sequencing run.")
+    parser.add_argument('-c', '--config', help="Config file. Required unless --dry-run is used.")
     parser.add_argument('--log-level')
-    parser.add_argument('--dry-run', action='store_true')
-    parser.add_argument('--run-dir')
-    
+    parser.add_argument('--dry-run', action='store_true', help="Collect the run and print it as JSON to stdout. Nothing is written.")
+    parser.add_argument('--run-dir', required=True)
     args = parser.parse_args()
-
-    config = {}
 
     try:
         log_level = getattr(logging, args.log_level.upper())
@@ -30,77 +32,59 @@ def main():
         log_level = logging.INFO
 
     logging.basicConfig(
-        format='{"timestamp": "%(asctime)s.%(msecs)03d", "level": "%(levelname)s", "module", "%(module)s", "function_name": "%(funcName)s", "line_num", %(lineno)d, "message": %(message)s}',
+        format=LOG_FORMAT,
         datefmt='%Y-%m-%dT%H:%M:%S',
         encoding='utf-8',
         level=log_level,
     )
     logging.debug(json.dumps({"event_type": "debug_logging_enabled"}))
 
+    config = {}
     if args.config:
         try:
-            config = sequencing_runs_collector.config.load_config(args.config, dry_run=args.dry_run)
+            config = sequencing_runs_collector.config.load_config(args.config)
             logging.info(json.dumps({"event_type": "config_loaded", "config_file": os.path.abspath(args.config)}))
-        except json.decoder.JSONDecodeError as e:
-            # If we fail to load the config file, we continue on with the
-            # last valid config that was loaded.
-            logging.error(json.dumps({"event_type": "load_config_failed", "config_file": os.path.abspath(args.config)}))
-            exit(-1)
-            
-    run = {}
-    instrument_type = None
-    instrument_model = None
-    run_id = os.path.basename(args.run_dir.rstrip('/'))
-    if re.match(illumina.MISEQ_RUN_ID_REGEX, run_id):
-        instrument_type = "ILLUMINA"
-        instrument_model = "MISEQ"
-    elif re.match(illumina.NEXTSEQ_RUN_ID_REGEX, run_id):
-        instrument_type = "ILLUMINA"
-        instrument_model = "NEXTSEQ"
-    elif re.match(nanopore.GRIDION_RUN_ID_REGEX, run_id):
-        instrument_type = "NANOPORE"
-        instrument_model = "GRIDION"
-    elif re.match(nanopore.PROMETHION_RUN_ID_REGEX, run_id):
-        instrument_type = "NANOPORE"
-        instrument_model = "PROMETHION"
-    else:
-        logging.info(json.dumps({'event_type': 'failed_to_determine_run_type', 'directory': os.path.abspath(args.run_dir)}))
-        exit(-1)
-    if os.path.exists(args.run_dir) and instrument_model != None and os.path.exists(os.path.join(args.run_dir, "upload_complete.json")):
-        logging.debug(json.dumps({"event_type": "sequencing_run_found", "sequencing_run_id": run_id}))
+        except (OSError, ValueError) as e:
+            logging.error(json.dumps({"event_type": "load_config_failed", "config_file": os.path.abspath(args.config), "error": str(e)}))
+            sys.exit(1)
+    elif not args.dry_run:
+        parser.error("--config is required unless --dry-run is used")
 
-        run = {
-            "run_id": run_id,
-            "instrument_type": instrument_type,
-            "instrument_model": instrument_model,
-            "run_dir": os.path.abspath(args.run_dir),
-        }
+    if not args.dry_run and 'output_directory' not in config:
+        logging.error(json.dumps({"event_type": "missing_config_key", "key": "output_directory"}))
+        sys.exit(1)
 
+    run_dir = os.path.abspath(args.run_dir)
+    run_id = os.path.basename(run_dir.rstrip('/'))
+    instrument = core.get_instrument_info_by_sequencing_run_id(run_id)
+    if instrument['instrument_model'] == "UNKNOWN":
+        logging.error(json.dumps({'event_type': 'failed_to_determine_run_type', 'directory': run_dir}))
+        sys.exit(1)
+    if not os.path.isdir(run_dir):
+        logging.error(json.dumps({'event_type': 'run_dir_not_found', 'directory': run_dir}))
+        sys.exit(1)
+    if not os.path.exists(os.path.join(run_dir, "upload_complete.json")):
+        logging.warning(json.dumps({'event_type': 'upload_complete_json_missing', 'directory': run_dir}))
+
+    run = {
+        "run_id": run_id,
+        "instrument_type": instrument['instrument_type'],
+        "instrument_model": instrument['instrument_model'],
+        "run_dir": run_dir,
+    }
+
+    if args.dry_run:
         if run['instrument_type'] == 'ILLUMINA':
-            run_to_submit = core.collect_illumina_run(config, run)
-            # TODO: further validation before submitting
-            if run_to_submit is not None:
-                if 'submit' not in config or config['submit']:
-                    core.submit_illumina_run(config, run_to_submit)
-                if 'write_to_file' in config and 'output_directory' in config:
-                    if os.path.exists(str(config['output_directory'])) and config['write_to_file']:
-                        output_file_path = os.path.join(str(config['output_directory']), run['run_id'] + '.json')
-                        with open(output_file_path, 'w') as f:
-                            json.dump(run_to_submit, f, indent=2)
-                            logging.info(json.dumps({'event_type': 'run_data_written_to_file', 'run_id': run['run_id'], 'output_file_path': os.path.abspath(output_file_path)}))
-            else:
-                logging.debug(json.dumps({'event_type': 'skipped_submitting_run', 'run': run}))
-        elif run['instrument_type'] == 'NANOPORE':
-            run_to_submit = core.collect_nanopore_run(config, run)
-            if 'submit' not in config or config['submit']:
-                core.submit_nanopore_run(config, run_to_submit)
-            if 'write_to_file' in config and 'output_directory' in config:
-                if os.path.exists(str(config['output_directory'])) and config['write_to_file']:
-                    output_file_path = os.path.join(str(config['output_directory']), run['run_id'] + '.json')
-                    with open(output_file_path, 'w') as f:
-                        json.dump(run_to_submit, f, indent=2)
-                        logging.info(json.dumps({'event_type': 'run_data_written_to_file', 'run_id': run['run_id'], 'output_file_path': os.path.abspath(output_file_path)}))
-                
+            collected_run = core.collect_illumina_run(config, run)
+        else:
+            collected_run = core.collect_nanopore_run(config, run)
+        json.dump(collected_run, sys.stdout, indent=2, default=_json_default)
+        sys.stdout.write('\n')
+        return
+
+    succeeded = core.collect_and_write_run(config, run)
+    sys.exit(0 if succeeded else 1)
+
 
 if __name__ == '__main__':
     main()

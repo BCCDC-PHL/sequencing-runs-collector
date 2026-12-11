@@ -205,9 +205,6 @@ def index_summary_barcode(run_dir_path):
 
         summary_dicts.append(summary_dict_translated_field_names)
 
-    print(json.dumps(summary_dicts[0:3], indent=2))
-    exit()
-
     return summary_dicts
 
 
