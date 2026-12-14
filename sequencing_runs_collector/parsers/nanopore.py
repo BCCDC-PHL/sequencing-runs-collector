@@ -89,7 +89,8 @@ def parse_final_summary(final_summary_path):
             'processing_stopped': 'timestamp_processing_stopped',
             'protocol': 'protocol_id',
             'flow_cell_id': 'flowcell_id',
-            
+            'position': 'instrument_position',
+            'protocol_group_id': 'experiment_name',
         }
 
         for original_field, translated_field in field_translation.items():
@@ -98,20 +99,91 @@ def parse_final_summary(final_summary_path):
     return final_summary
 
 
-def parse_sequencing_run_report(report_path):
-    """
-    """
-    parsed_report = {}
-    
-    with open(report_path, 'r') as f:
-        full_report = json.load(f)
-        parsed_report = full_report
+def _to_int(value) -> Optional[int]:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
-    return parsed_report
-    
 
-def collect_run_yield_from_run_report(parsed_report):
+def _to_float(value) -> Optional[float]:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _timestamp_str(timestamp: Optional[str]) -> Optional[str]:
+    parsed = _parse_minknow_timestamp(timestamp)
+    return str(parsed) if parsed is not None else None
+
+
+def _percent(numerator: Optional[int], denominator: Optional[int]) -> Optional[float]:
+    if numerator is None or not denominator:
+        return None
+    return numerator / denominator * 100
+
+
+# Counts in an acquisition's `yield_summary`. The report is protobuf-generated JSON,
+# which omits fields whose value is zero (an acquisition that produced no reads has
+# `"yield_summary": {}`), so a missing count is read as 0.
+_YIELD_COUNT_FIELDS = [
+    'read_count',
+    'basecalled_pass_read_count',
+    'basecalled_fail_read_count',
+    'basecalled_skipped_read_count',
+    'basecalled_pass_bases',
+    'basecalled_fail_bases',
+]
+
+
+def _yield_counts(acquisition: dict) -> Optional[dict]:
     """
+    :return: The yield counts for an acquisition, or None if it has no yield summary at all.
+    """
+    yield_summary = acquisition.get('acquisition_run_info', {}).get('yield_summary')
+    if not isinstance(yield_summary, dict):
+        return None
+    return {field: _to_int(yield_summary.get(field, 0)) for field in _YIELD_COUNT_FIELDS}
+
+
+def collect_run_info_from_run_report(run_report: dict) -> dict:
+    """
+    Collect run-level info from a MinKNOW run report.
+
+    :param run_report: Parsed `report_*.json`
+    :type run_report: dict
+    :return: Run info. Missing values are None.
+    :rtype: dict[str, object]
+    """
+    protocol_run_info = run_report.get('protocol_run_info', {}) or {}
+    flow_cell = protocol_run_info.get('flow_cell', {}) or {}
+    device = protocol_run_info.get('device', {}) or {}
+    user_info = protocol_run_info.get('user_info', {}) or {}
+    software_versions = protocol_run_info.get('software_versions', {}) or {}
+
+    return {
+        'flowcell_id': flow_cell.get('flow_cell_id') or flow_cell.get('user_specified_flow_cell_id') or None,
+        'flowcell_product_code': flow_cell.get('product_code') or flow_cell.get('user_specified_product_code') or None,
+        'flowcell_channel_count': _to_int(flow_cell.get('channel_count')),
+        'device_type': device.get('device_type'),
+        'protocol_id': protocol_run_info.get('protocol_id'),
+        'protocol_run_id': protocol_run_info.get('run_id'),
+        'sequencing_kit': (user_info.get('kit_info', {}) or {}).get('sequencing_kit'),
+        'minknow_version': (software_versions.get('minknow', {}) or {}).get('full'),
+        'timestamp_protocol_started': _timestamp_str(protocol_run_info.get('start_time')),
+        'timestamp_protocol_ended': _timestamp_str(protocol_run_info.get('end_time')),
+    }
+
+
+def collect_run_yield_from_run_report(parsed_report: dict) -> dict:
+    """
+    Total the yield over all acquisitions in a run report.
+
+    :param parsed_report: Parsed `report_*.json`
+    :type parsed_report: dict
+    :return: Run yield. Values are None if no acquisition had a yield summary.
+    :rtype: dict[str, object]
     """
     run_yield = {
         'num_reads_total': None,
@@ -119,88 +191,65 @@ def collect_run_yield_from_run_report(parsed_report):
         'yield_bases': None,
         'yield_gigabases': None,
     }
+    for acquisition in parsed_report.get('acquisitions', []) or []:
+        counts = _yield_counts(acquisition)
+        if counts is None:
+            continue
+        for run_field, count_field in (('num_reads_total', 'read_count'),
+                                       ('num_reads_passed_filter', 'basecalled_pass_read_count'),
+                                       ('yield_bases', 'basecalled_pass_bases')):
+            if counts[count_field] is not None:
+                run_yield[run_field] = (run_yield[run_field] or 0) + counts[count_field]
 
-    if 'acquisitions' in parsed_report:
-        acquisitions = parsed_report['acquisitions']
-        for acquisition in acquisitions:
-            try:
-                acquisition_reads = int(acquisition['acquisition_run_info']['yield_summary']['read_count'])
-                if run_yield['num_reads_total'] == None:
-                    run_yield['num_reads_total'] = acquisition_reads
-                else:
-                    run_yield['num_reads_total'] += acquisition_reads
-                acquisition_reads_passed = int(acquisition['acquisition_run_info']['yield_summary']['basecalled_pass_read_count'])
-                if run_yield['num_reads_passed_filter'] == None:
-                    run_yield['num_reads_passed_filter'] = acquisition_reads_passed
-                else:
-                    run_yield['num_reads_passed_filter'] += acquisition_reads_passed
-                acquisition_bases = int(acquisition['acquisition_run_info']['yield_summary']['basecalled_pass_bases'])
-                if run_yield['yield_bases'] == None:
-                    run_yield['yield_bases'] = acquisition_bases
-                else:
-                    run_yield['yield_bases'] += acquisition_bases
-            except KeyError as e:
-                pass
-
-        if run_yield['yield_bases'] != None:
-            run_yield['yield_gigabases'] = run_yield['yield_bases'] / 1000000000
+    if run_yield['yield_bases'] is not None:
+        run_yield['yield_gigabases'] = run_yield['yield_bases'] / 1000000000
     return run_yield
 
 
-def collect_acquisition_runs_from_run_report(run_report):
+def collect_acquisition_runs_from_run_report(run_report: dict) -> list:
     """
+    Collect one record per acquisition in a run report. A run usually has a short
+    platform-QC acquisition followed by the sequencing acquisition(s); `purpose`
+    tells them apart.
+
+    :param run_report: Parsed `report_*.json`
+    :type run_report: dict
+    :return: Acquisition records. Missing values are None.
+    :rtype: list[dict[str, object]]
     """
     acquisitions = []
-    if 'acquisitions' in run_report:
-        for acquisition in run_report['acquisitions']:
-            a = {
-                'acquisition_run_id': None,
-                'timestamp_acquisition_started': None,
-                'timestamp_acquisition_ended': None,
-                'num_reads_total': None,
-                'num_reads_passed_filter': None,
-                'percent_reads_passed_filter': None,
-                'num_reads_skipped': None,
-                'num_bases_passed_filter': None,
-                'basecalling_config_filename': None,
-            }
-            # TODO: separate out some of this into separate try/except
-            # Currently, it 'short-circuits' if any field fails to parse
-            try:
-                a['acquisition_run_id'] = acquisition['acquisition_run_info']['run_id']
-                a['num_reads_total'] = int(acquisition['acquisition_run_info']['yield_summary']['read_count'])
-                a['num_reads_passed_filter'] = int(acquisition['acquisition_run_info']['yield_summary']['basecalled_pass_read_count'])
-                a['num_reads_skipped'] = int(acquisition['acquisition_run_info']['yield_summary']['basecalled_skipped_read_count'])
-                if a['num_reads_total'] > 0:
-                    a['percent_reads_passed_filter'] = a['num_reads_passed_filter'] / a['num_reads_total'] * 100
-                else:
-                    a['percent_reads_passed_filter'] = 0.0
-                num_bases_passed = int(acquisition['acquisition_run_info']['yield_summary']['basecalled_pass_bases'])
-                num_bases_failed = int(acquisition['acquisition_run_info']['yield_summary']['basecalled_fail_bases'])
-                num_bases_total = num_bases_passed + num_bases_failed
-                a['num_bases_total'] = num_bases_total
-                a['num_bases_passed_filter'] = num_bases_passed
-                if num_bases_total > 0:
-                    a['percent_bases_passed_filter'] = a['num_bases_passed_filter'] / a['num_bases_total'] * 100
-                else:
-                    a['percent_bases_passed_filter'] = 0.0
+    for acquisition in run_report.get('acquisitions', []) or []:
+        info = acquisition.get('acquisition_run_info', {}) or {}
+        config_summary = info.get('config_summary', {}) or {}
+        counts = _yield_counts(acquisition) or {}
 
-                a['timestamp_acquisition_started'] = _parse_minknow_timestamp(acquisition['acquisition_run_info'].get('start_time'))
-                a['timestamp_acquisition_ended'] = _parse_minknow_timestamp(acquisition['acquisition_run_info'].get('end_time'))
-                a['startup_state'] = acquisition['acquisition_run_info']['startup_state']
-                a['state'] = acquisition['acquisition_run_info']['state']
-                a['finishing_state'] = acquisition['acquisition_run_info']['finishing_state']
-                a['stop_reason'] = acquisition['acquisition_run_info']['stop_reason']
-                a['basecalling_config_filename'] = acquisition['acquisition_run_info']['config_summary']['basecalling_config_filename']
-                a['purpose'] = acquisition['acquisition_run_info']['config_summary']['purpose']
-                a['events_to_base_ratio'] = float(acquisition['acquisition_run_info']['config_summary']['events_to_base_ratio'])
-                a['sample_rate'] = int(acquisition['acquisition_run_info']['config_summary']['sample_rate'])
-                a['channel_count'] = int(acquisition['acquisition_run_info']['config_summary']['channel_count'])
-            except KeyError as e:
-                pass
-            except ValueError as e:
-                pass
+        num_bases_passed = counts.get('basecalled_pass_bases')
+        num_bases_failed = counts.get('basecalled_fail_bases')
+        num_bases_total = None
+        if num_bases_passed is not None and num_bases_failed is not None:
+            num_bases_total = num_bases_passed + num_bases_failed
 
-            acquisitions.append(a)
-            
+        acquisitions.append({
+            'acquisition_run_id': info.get('run_id'),
+            'purpose': config_summary.get('purpose'),
+            'state': info.get('state'),
+            'stop_reason': info.get('stop_reason'),
+            'timestamp_acquisition_started': _timestamp_str(info.get('start_time')),
+            'timestamp_acquisition_ended': _timestamp_str(info.get('end_time')),
+            'num_reads_total': counts.get('read_count'),
+            'num_reads_passed_filter': counts.get('basecalled_pass_read_count'),
+            'num_reads_failed_filter': counts.get('basecalled_fail_read_count'),
+            'num_reads_skipped': counts.get('basecalled_skipped_read_count'),
+            'percent_reads_passed_filter': _percent(counts.get('basecalled_pass_read_count'), counts.get('read_count')),
+            'num_bases_total': num_bases_total,
+            'num_bases_passed_filter': num_bases_passed,
+            'num_bases_failed_filter': num_bases_failed,
+            'percent_bases_passed_filter': _percent(num_bases_passed, num_bases_total),
+            'basecalling_enabled': config_summary.get('basecalling_enabled'),
+            'basecalling_model_version': config_summary.get('basecalling_model_version'),
+            'channel_count': _to_int(config_summary.get('channel_count')),
+            'sample_rate': _to_int(config_summary.get('sample_rate')),
+            'events_to_base_ratio': _to_float(config_summary.get('events_to_base_ratio')),
+        })
+
     return acquisitions

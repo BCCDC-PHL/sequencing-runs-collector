@@ -2,6 +2,7 @@
 dev-config*.json
 test_output
 project_id_translation.csv
+tmp
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

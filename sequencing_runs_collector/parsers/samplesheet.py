@@ -434,22 +434,39 @@ def parse_samplesheet_nextseq(samplesheet_path: str):
     return samplesheet
 
 
-def parse_samplesheet_gridion(samplesheet_path: Path):
+def parse_samplesheet_nanopore(samplesheet_path: Path):
     """
+    Parse a MinKNOW samplesheet (GridION or PromethION).
+
+    By convention, the `alias` column holds `<library_id>_<project_id>`. Library IDs
+    don't contain underscores but project IDs may, so the alias is split on the
+    first underscore only.
+
+    :param samplesheet_path: Path to the samplesheet
+    :type samplesheet_path: Path
+    :return: One dict per samplesheet row, with `library_id` and `project_id` added
+             when the alias follows the convention (otherwise they're None).
+    :rtype: list[dict[str, str]]
     """
     samplesheet = []
-    with open(samplesheet_path, 'r') as f:
+    with open(samplesheet_path, 'r', newline='') as f:
         reader = csv.DictReader(f)
         for row in reader:
-            if 'alias' in row:
-                alias_split = row['alias'].split('_', 1)
-                if len(alias_split) == 2:
-                    library_id, project_id = alias_split
-                    row['library_id'] = library_id
-                    row['project_id'] = project_id
+            row = {(k or '').strip(): (v or '').strip() for k, v in row.items()}
+            if not any(row.values()):
+                continue
+            row['library_id'] = None
+            row['project_id'] = None
+            alias_split = row.get('alias', '').split('_', 1)
+            if len(alias_split) == 2 and all(alias_split):
+                row['library_id'], row['project_id'] = alias_split
             samplesheet.append(row)
 
     return samplesheet
+
+
+# Kept for backwards compatibility.
+parse_samplesheet_gridion = parse_samplesheet_nanopore
 
 
 def parse_samplesheet(samplesheet_path: str, instrument_type: str, instrument_model: str) -> Optional[dict[str, object]]:
@@ -467,8 +484,8 @@ def parse_samplesheet(samplesheet_path: str, instrument_type: str, instrument_mo
     elif instrument_model in ('NEXTSEQ', 'MISEQ_I100'):
         # The i100 uses the same v2 (BCL Convert) samplesheet format as the NextSeq 2000.
         samplesheet = parse_samplesheet_nextseq(samplesheet_path)
-    elif instrument_model == 'GRIDION':
-        samplesheet = parse_samplesheet_gridion(samplesheet_path)
+    elif instrument_model in ('GRIDION', 'PROMETHION'):
+        samplesheet = parse_samplesheet_nanopore(samplesheet_path)
 
     return samplesheet
 

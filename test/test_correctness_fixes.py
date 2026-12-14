@@ -189,9 +189,9 @@ class TestNanoporeParsers(unittest.TestCase):
         }}]}
         acq = nanopore_parser.collect_acquisition_runs_from_run_report(report)[0]
         utc = datetime.timezone.utc
-        self.assertEqual(acq['timestamp_acquisition_started'], datetime.datetime(2024, 1, 1, 0, 0, 0, 0, tzinfo=utc))
+        self.assertEqual(acq['timestamp_acquisition_started'], str(datetime.datetime(2024, 1, 1, 0, 0, 0, 0, tzinfo=utc)))
         # Previously the end timestamp was built from the start time's date/time.
-        self.assertEqual(acq['timestamp_acquisition_ended'], datetime.datetime(2024, 1, 3, 12, 0, 0, 500000, tzinfo=utc))
+        self.assertEqual(acq['timestamp_acquisition_ended'], str(datetime.datetime(2024, 1, 3, 12, 0, 0, 500000, tzinfo=utc)))
         self.assertEqual(acq['channel_count'], 512)
 
     def test_final_summary_bools_and_missing_fields(self):
