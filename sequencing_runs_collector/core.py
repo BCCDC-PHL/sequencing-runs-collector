@@ -12,6 +12,7 @@ from pathlib import Path
 
 import sequencing_runs_collector.illumina as illumina
 import sequencing_runs_collector.nanopore as nanopore
+import sequencing_runs_collector.parsers.nanopore as nanopore_parser
 import sequencing_runs_collector.parsers.samplesheet as samplesheet
 
 
@@ -227,56 +228,112 @@ def collect_illumina_run(config, run):
 
 def collect_nanopore_run(config, run):
     """
+    Collect data for an Oxford Nanopore sequencing run from the standard MinKNOW outputs
+    in the run directory: `final_summary_*.txt`, `report_*.json` and the samplesheet.
+    A missing or unreadable file is logged, and the fields that come from it are left blank.
+
+    :param config: Application config.
+    :type config: dict[str, object]
+    :param run: Run info. Keys: [run_id, instrument_type, instrument_model, run_dir]
+    :type run: dict[str, object]
+    :return: Sequencing run data, with `acquisitions` and `sequenced_libraries` lists.
+    :rtype: dict[str, object]
     """
-    sequencing_run = {}
     sequencing_run_id = run['run_id']
     instrument_type = run['instrument_type']
     instrument_model = run['instrument_model']
     run_dir = run['run_dir']
 
-    sequencing_run['sequencing_run_id'] = sequencing_run_id
+    sequencing_run = {
+        'sequencing_run_id': sequencing_run_id,
+        'run_date': run_id_to_date(sequencing_run_id),
+        'acquisitions': [],
+        'sequenced_libraries': [],
+    }
 
-    run_date = run_id_to_date(sequencing_run_id)
-    sequencing_run['run_date'] = run_date
+    report_json_path = nanopore.find_report_json(run_dir)
+    run_report = nanopore.parse_report_json(report_json_path) if report_json_path else None
+    if run_report is None:
+        logging.error(json.dumps({'event_type': 'failed_to_find_report_json', 'sequencing_run_id': sequencing_run_id, 'run_dir': run_dir}))
+    else:
+        sequencing_run.update(nanopore_parser.collect_run_info_from_run_report(run_report))
+        sequencing_run.update(nanopore_parser.collect_run_yield_from_run_report(run_report))
+        sequencing_run['acquisitions'] = nanopore_parser.collect_acquisition_runs_from_run_report(run_report)
 
-    samplesheet_path = nanopore.find_samplesheet(run_dir, instrument_model)
-    if not samplesheet_path:
-        logging.error(json.dumps({
-            'event_type': 'failed_to_find_samplesheet',
-            'sequencing_run_id': sequencing_run_id,
-            'run_dir': run_dir,
-        }))
+    # The final summary is written by MinKNOW at the end of the run; prefer its values
+    # for the fields it shares with the report (it names the host instrument, e.g. the
+    # GridION that a P2 Solo is attached to).
+    final_summary = None
+    final_summary_path = nanopore.find_final_summary(run_dir)
+    if final_summary_path is None:
+        logging.error(json.dumps({'event_type': 'failed_to_find_final_summary', 'sequencing_run_id': sequencing_run_id, 'run_dir': run_dir}))
+    else:
+        final_summary = nanopore_parser.parse_final_summary(final_summary_path)
+        for field in ('instrument_id', 'instrument_position', 'flowcell_id', 'protocol_id', 'protocol_run_id',
+                      'experiment_name', 'basecalling_enabled', 'timestamp_acquisition_started',
+                      'timestamp_acquisition_stopped', 'timestamp_processing_stopped'):
+            if final_summary.get(field) is not None:
+                sequencing_run[field] = final_summary[field]
+
+    if not sequencing_run.get('flowcell_id'):
+        # Run IDs end in `_<flowcell_id>_<protocol_run_id_prefix>`.
+        sequencing_run['flowcell_id'] = sequencing_run_id.split('_')[-2]
+
+    samplesheet_path = nanopore.find_samplesheet(run_dir)
+    if samplesheet_path is None:
+        logging.error(json.dumps({'event_type': 'failed_to_find_samplesheet', 'sequencing_run_id': sequencing_run_id, 'run_dir': run_dir}))
         return sequencing_run
-    
+    sequencing_run['samplesheet_path'] = os.path.relpath(samplesheet_path, run_dir)
+
     parsed_samplesheet = samplesheet.parse_samplesheet(samplesheet_path, instrument_type, instrument_model)
     if not parsed_samplesheet:
-        logging.error(json.dumps({
-            'event_type': 'failed_to_parse_samplesheet',
-            'sequencing_run_id': sequencing_run_id,
-            'run_dir': run_dir,
-        }))
+        logging.error(json.dumps({'event_type': 'failed_to_parse_samplesheet', 'sequencing_run_id': sequencing_run_id, 'run_dir': run_dir}))
         return sequencing_run
 
-    sequencing_run['sequenced_libraries'] = []
-    for samplesheet_row in parsed_samplesheet:
-        sequenced_library = {
-            'alias': samplesheet_row.get('alias', None),
-            'library_id': samplesheet_row.get('library_id', None),
-            'project_id': samplesheet_row.get('project_id', None),
-            'barcode': samplesheet_row.get('barcode', None),
-        }
-        sequencing_run['sequenced_libraries'].append(sequenced_library)
-    
-    report_json_path = nanopore.find_report_json(run_dir, instrument_type)
-    if not report_json_path:
-        logging.error(json.dumps({
-            'event_type': 'failed_to_find_report_json',
-            'sequencing_run_id': sequencing_run_id,
-            'run_dir': run_dir,
-        }))
-        return sequencing_run
-        
-    parsed_report_json = nanopore.parse_report_json(report_json_path)
+    project_id_translation = config.get('project_id_translation', {})
+    fastq_dir = nanopore.find_fastq_output_dir(run_dir)
+    for row in parsed_samplesheet:
+        if not row.get('library_id'):
+            logging.warning(json.dumps({
+                'event_type': 'samplesheet_alias_not_split',
+                'sequencing_run_id': sequencing_run_id,
+                'barcode': row.get('barcode'),
+            }))
+            continue
+        library_fastq_dir = None
+        if fastq_dir is not None:
+            library_fastq_dir = nanopore.find_library_fastq_dir(fastq_dir, row.get('alias'), row.get('barcode'))
+        project_id = row.get('project_id')
+        sequencing_run['sequenced_libraries'].append({
+            'library_id': row['library_id'],
+            'project_id_samplesheet': project_id,
+            'project_id_translated': project_id_translation.get(project_id, project_id),
+            'alias': row.get('alias') or None,
+            'barcode': row.get('barcode') or None,
+            'fastq_dir_path': os.path.relpath(library_fastq_dir, run_dir) if library_fastq_dir is not None else None,
+        })
+
+    # Per-library read stats come from MinKNOW's per-read sequencing summary, which can
+    # be many GB, so this follows the same opt-out as Illumina FASTQ stats.
+    if config.get('collect_fastq_stats', False) and sequencing_run['sequenced_libraries']:
+        sequencing_summary_path = nanopore.find_sequencing_summary(run_dir, final_summary)
+        if sequencing_summary_path is None:
+            logging.error(json.dumps({'event_type': 'failed_to_find_sequencing_summary', 'sequencing_run_id': sequencing_run_id, 'run_dir': run_dir}))
+        else:
+            barcodes = {lib['barcode'] for lib in sequencing_run['sequenced_libraries'] if lib['barcode']}
+            timestamp_start = datetime.datetime.now()
+            logging.info(json.dumps({'event_type': 'summarize_sequencing_summary_start', 'sequencing_run_id': sequencing_run_id,
+                                     'sequencing_summary_path': str(sequencing_summary_path)}))
+            read_stats = nanopore.summarize_reads_by_barcode(sequencing_summary_path, barcodes)
+            logging.info(json.dumps({'event_type': 'summarize_sequencing_summary_complete', 'sequencing_run_id': sequencing_run_id,
+                                     'duration_seconds': (datetime.datetime.now() - timestamp_start).total_seconds()}))
+            if read_stats is not None:
+                for lib in sequencing_run['sequenced_libraries']:
+                    # A barcode with no reads at all doesn't appear in the summary.
+                    lib.update(read_stats.get(lib['barcode'], {
+                        'num_reads_passed_filter': 0, 'num_reads_failed_filter': 0,
+                        'num_bases_passed_filter': 0, 'num_bases_failed_filter': 0,
+                    }))
 
     return sequencing_run
 
@@ -383,27 +440,86 @@ def write_collected_illumina_run(collected_run: dict, run_output_path: Path):
     
 def write_collected_nanopore_run(collected_run: dict, run_output_path: Path):
     """
+    Write a collected Nanopore run as three CSVs in `run_output_path`:
+    `<run_id>_run_summary.csv`, `<run_id>_acquisitions.csv` and
+    `<run_id>_sequenced_libraries.csv`.
     """
-    
     sequencing_run_id = collected_run['sequencing_run_id']
 
     run_summary_output_fieldnames = [
         'sequencing_run_id',
         'flowcell_id',
         'flowcell_product_code',
+        'flowcell_channel_count',
         'run_date',
         'instrument_id',
+        'instrument_position',
+        'device_type',
+        'experiment_name',
         'protocol_id',
         'protocol_run_id',
-        'flowcell_channel_count'
+        'sequencing_kit',
+        'minknow_version',
+        'basecalling_enabled',
+        'samplesheet_path',
+        'timestamp_acquisition_started',
+        'timestamp_acquisition_stopped',
+        'timestamp_processing_stopped',
+        'num_reads_total',
+        'num_reads_passed_filter',
+        'yield_bases',
+        'yield_gigabases',
     ]
-    
+    acquisitions_output_fieldnames = [
+        'sequencing_run_id',
+        'acquisition_run_id',
+        'purpose',
+        'state',
+        'stop_reason',
+        'timestamp_acquisition_started',
+        'timestamp_acquisition_ended',
+        'num_reads_total',
+        'num_reads_passed_filter',
+        'num_reads_failed_filter',
+        'num_reads_skipped',
+        'percent_reads_passed_filter',
+        'num_bases_total',
+        'num_bases_passed_filter',
+        'num_bases_failed_filter',
+        'percent_bases_passed_filter',
+        'basecalling_enabled',
+        'basecalling_model_version',
+        'channel_count',
+        'sample_rate',
+        'events_to_base_ratio',
+    ]
+    sequenced_libraries_output_fieldnames = [
+        'sequencing_run_id',
+        'library_id',
+        'project_id_samplesheet',
+        'project_id_translated',
+        'alias',
+        'barcode',
+        'fastq_dir_path',
+        'num_reads_passed_filter',
+        'num_reads_failed_filter',
+        'num_bases_passed_filter',
+        'num_bases_failed_filter',
+        'read_n50_passed_filter',
+        'mean_read_qscore_passed_filter',
+    ]
 
-    run_summary_output_path = os.path.join(run_output_path, f"{sequencing_run_id}_run_summary.csv")
-    with open(run_summary_output_path, 'w') as f:
-        writer = csv.DictWriter(f, fieldnames=run_summary_output_fieldnames, quoting=csv.QUOTE_MINIMAL, extrasaction='ignore')
-        writer.writeheader()
-        writer.writerow(collected_run)
+    outputs = [
+        (f"{sequencing_run_id}_run_summary.csv", run_summary_output_fieldnames, [collected_run]),
+        (f"{sequencing_run_id}_acquisitions.csv", acquisitions_output_fieldnames, collected_run.get('acquisitions', [])),
+        (f"{sequencing_run_id}_sequenced_libraries.csv", sequenced_libraries_output_fieldnames, collected_run.get('sequenced_libraries', [])),
+    ]
+    for filename, fieldnames, rows in outputs:
+        with open(os.path.join(run_output_path, filename), 'w', newline='') as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames, quoting=csv.QUOTE_MINIMAL, extrasaction='ignore')
+            writer.writeheader()
+            for row in rows:
+                writer.writerow({**row, 'sequencing_run_id': sequencing_run_id})
 
 
 def collect_and_write_run(config: dict, run: dict, run_output_dir: Optional[str] = None) -> bool:
