@@ -8,11 +8,11 @@ setup(
     author_email='dan.fornika@bccdc.ca',
     url='https://github.com/BCCDC-PHL/sequencing-runs-collector',
     packages=find_packages(exclude=('tests', 'tests.*')),
-    python_requires='>=3.10,<3.14',
+    python_requires='>=3.10,<3.15',
     install_requires=[
         "jsonschema",
         "xmltodict==0.14.2",
-        "interop==1.5.0",
+        "interop==1.9.0",
         "pyfastx==2.2.0",
         "pytz==2023.3"
     ],
