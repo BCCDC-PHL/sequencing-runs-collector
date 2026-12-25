@@ -20,7 +20,8 @@ A directory is collected if:
 
 - it's directly inside one of the config's `run_parent_dirs`
 - its whole name is a run ID in one of the formats above, so renamed copies like `<run_id>_old` are ignored
-- it contains a file called `upload_complete.json`
+- it contains a file called `upload_complete.json`, which shows that the upload to the analysis server is complete. A run
+  without it is skipped, and checked again in the next scan
 - there's no output for that run ID yet
 
 !!! note "Runs are only collected once"

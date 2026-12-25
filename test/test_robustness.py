@@ -105,6 +105,18 @@ class TestFindingRuns(TempDirTestCase):
             self.assertNotEqual(core.get_instrument_info_by_sequencing_run_id(run_id)['instrument_model'], 'UNKNOWN')
             self.assertEqual(core.get_instrument_info_by_sequencing_run_id(run_id + '_old')['instrument_model'], 'UNKNOWN')
 
+    def test_run_is_skipped_until_its_upload_is_complete(self):
+        sentinel = Path(make_i100_run(str(self.runs))) / 'upload_complete.json'
+        sentinel.unlink()
+        config_path = self.write_config()
+        config = load_config(config_path)
+        self.assertEqual(service.run_scan(config_path, config, threading.Event())[1], 0)
+        self.assertEqual(list(self.output.iterdir()), [])
+
+        sentinel.touch()
+        self.assertEqual(service.run_scan(config_path, config, threading.Event())[1], 1)
+        self.assertTrue((self.output / 'illumina' / I100_RUN_ID).is_dir())
+
     def test_unusable_parent_dirs_do_not_stop_the_others(self):
         make_i100_run(str(self.runs))
         not_a_dir = self.write('file', '')

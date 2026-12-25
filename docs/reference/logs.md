@@ -17,7 +17,7 @@ Logs are in [JSON Lines](https://jsonlines.org/) format: each line is a JSON obj
 | `run_parent_dir_unreadable` | A parent directory exists but can't be read, so its runs were skipped |
 | `run_parent_dir_not_found` | A parent directory doesn't exist. This is expected for ones that are listed ahead of time |
 | `collect_run_failed` | A run couldn't be collected. It's tried again at the next scan |
-| `no_libraries_collected` | An Illumina run was collected, but without any libraries. This is usually because it has no samplesheet, or hadn't been demultiplexed yet. It won't be collected again unless you delete its output |
+| `no_libraries_collected` | An Illumina run was collected, but without any libraries. This is usually because its samplesheet is missing, or isn't where it's expected to be. It won't be collected again unless you delete its output |
 | `failed_to_find_samplesheet`, `failed_to_parse_samplesheet` | The same, for a Nanopore run |
 | `interop_summary_failed` | An Illumina run's metrics couldn't be read, so they're blank |
 | `fastq_stats_failed` | A FASTQ file couldn't be read, so that library's stats are blank |
