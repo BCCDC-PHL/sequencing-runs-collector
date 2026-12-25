@@ -1,94 +1,69 @@
-import json
+"""
+Parsers for Illumina's `RunInfo.xml`.
+"""
+
 import logging
 import os
+
+from typing import Any, Union
+
 import xmltodict
 
+from sequencing_runs_collector.util import as_list, to_int
 
-def parse_runinfo_miseq_v1(runinfo_path):
+
+def _parse_runinfo(runinfo_path: Union[str, os.PathLike]) -> dict[str, Any]:
+    """
+    Parse a `RunInfo.xml` file. Its structure is the same for all of the instruments we support.
+    Invalid values are logged, and left out.
+    """
+    try:
+        with open(runinfo_path) as f:
+            doc = xmltodict.parse(f.read(), process_namespaces=True)
+        runinfo_reads = as_list(doc["RunInfo"]["Run"]["Reads"]["Read"])
+    except Exception as e:
+        logging.error({'event_type': 'invalid_runinfo', 'runinfo_path': str(runinfo_path), 'error': repr(e)})
+        return {}
+
+    reads = []
+    for runinfo_read in runinfo_reads:
+        read: dict[str, Any] = {}
+        for field, attribute in (('number', '@Number'), ('num_cycles', '@NumCycles')):
+            value = to_int(runinfo_read.get(attribute))
+            if value is None:
+                logging.error({'event_type': 'invalid_runinfo', 'runinfo_path': str(runinfo_path), 'read': runinfo_read})
+            else:
+                read[field] = value
+
+        if runinfo_read.get('@IsIndexedRead') == 'Y':
+            read['is_indexed_read'] = True
+        elif runinfo_read.get('@IsIndexedRead') == 'N':
+            read['is_indexed_read'] = False
+
+        reads.append(read)
+
+    return {'reads': reads}
+
+
+def parse_runinfo_miseq_v1(runinfo_path: Union[str, os.PathLike]) -> dict[str, Any]:
     """
     Parse the RunInfo.xml file for a MiSeq run.
 
     :param runinfo_path: Path to the RunInfo.xml file
-    :type runinfo_path: str
-    :return: Run information
-    :rtype: dict[str, object]
+    :type runinfo_path: Union[str, os.PathLike]
+    :return: Run information, with a list of `reads`. Empty if the file can't be parsed.
+    :rtype: dict[str, Any]
     """
-    runinfo = {}
-    doc = None
-    try:
-        with open(runinfo_path) as f:
-            doc = xmltodict.parse(f.read(), process_namespaces=True)
-    except Exception as e:
-        logging.error(json.dumps({'event_type': 'invalid_runinfo', 'runinfo_path': str(runinfo_path), 'error': str(e)}))
-
-    if doc is not None:
-        reads = []
-        runinfo_reads = doc["RunInfo"]["Run"]["Reads"]["Read"]
-        # When the runinfo file has only one read, it is a dict, not a list
-        if isinstance(runinfo_reads, dict):
-            runinfo_reads = [runinfo_reads]
-        for read in runinfo_reads:
-            r = {}
-            try:
-                r['number'] = int(read['@Number'])
-            except (ValueError, TypeError) as e:
-                logging.error(json.dumps({'event_type': 'invalid_runinfo', 'runinfo_path': runinfo_path, 'read': read}))
-            try:
-                r['num_cycles'] = int(read['@NumCycles'])
-            except (ValueError, TypeError) as e:
-                logging.error(json.dumps({'event_type': 'invalid_runinfo', 'runinfo_path': runinfo_path, 'read': read}))
-            
-            if '@IsIndexedRead' in read and read['@IsIndexedRead'] == 'Y':
-                r['is_indexed_read'] = True
-            elif '@IsIndexedRead' in read and read['@IsIndexedRead'] == 'N':
-                r['is_indexed_read'] = False
-
-            reads.append(r)
-        runinfo['reads'] = reads
-
-    return runinfo
+    return _parse_runinfo(runinfo_path)
 
 
-def parse_runinfo_nextseq_v1(runinfo_path):
+def parse_runinfo_nextseq_v1(runinfo_path: Union[str, os.PathLike]) -> dict[str, Any]:
     """
-    Parse the RunInfo.xml file for a NextSeq run.
+    Parse the RunInfo.xml file for a NextSeq or i100 run.
 
     :param runinfo_path: Path to the RunInfo.xml file
-    :type runinfo_path: str
-    :return: Run information
-    :rtype: dict[str, object]
+    :type runinfo_path: Union[str, os.PathLike]
+    :return: Run information, with a list of `reads`. Empty if the file can't be parsed.
+    :rtype: dict[str, Any]
     """
-    runinfo = {}
-    doc = None
-    try:
-        with open(runinfo_path) as f:
-            doc = xmltodict.parse(f.read(), process_namespaces=True)
-    except Exception as e:
-        logging.error(json.dumps({'event_type': 'invalid_runinfo', 'runinfo_path': str(runinfo_path), 'error': str(e)}))
-
-    if doc is not None:
-        reads = []
-        runinfo_reads = doc["RunInfo"]["Run"]["Reads"]["Read"]
-        # When the runinfo file has only one read, it is a dict, not a list
-        if isinstance(runinfo_reads, dict):
-            runinfo_reads = [runinfo_reads]
-        for read in runinfo_reads:
-            r = {}
-            try:
-                r['number'] = int(read.get('@Number', None))
-            except (ValueError, TypeError) as e:
-                logging.error(json.dumps({'event_type': 'invalid_runinfo', 'runinfo_path': runinfo_path, 'read': read}))
-            try:
-                r['num_cycles'] = int(read.get('@NumCycles', None))
-            except (ValueError, TypeError) as e:
-                logging.error(json.dumps({'event_type': 'invalid_runinfo', 'runinfo_path': runinfo_path, 'read': read}))
-            if '@IsIndexedRead' in read and read['@IsIndexedRead'] == 'Y':
-                r['is_indexed_read'] = True
-            elif '@IsIndexedRead' in read and read['@IsIndexedRead'] == 'N':
-                r['is_indexed_read'] = False
-
-            reads.append(r)
-
-        runinfo['reads'] = reads
-
-    return runinfo
+    return _parse_runinfo(runinfo_path)

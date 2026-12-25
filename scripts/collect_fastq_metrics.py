@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+"""
+Print basic statistics for a FASTQ file, as JSON.
+"""
 
 import argparse
 import hashlib
@@ -8,17 +11,32 @@ import os
 import pyfastx
 
 
-def md5(file_path):
+def md5(file_path: str) -> str:
     """
+    Calculate the MD5 checksum of a file.
+
+    :param file_path: Path to the file
+    :type file_path: str
+    :return: MD5 checksum
+    :rtype: str
     """
+    file_hash = hashlib.md5()
     with open(file_path, 'rb') as f:
-        file_contents = f.read()
-        md5 = hashlib.md5(file_contents).hexdigest()
+        while chunk := f.read(1024 * 1024):
+            file_hash.update(chunk)
 
-    return md5
+    return file_hash.hexdigest()
 
 
-def main(args):
+def main(args: argparse.Namespace) -> None:
+    """
+    Collect statistics for the FASTQ file, and print them.
+
+    :param args: Parsed command-line arguments
+    :type args: argparse.Namespace
+    :return: None
+    :rtype: None
+    """
     filename = os.path.basename(args.fastq)
     md5_checksum = md5(args.fastq)
     total_reads = 0
@@ -50,7 +68,7 @@ def main(args):
         'total_reads': total_reads,
         'total_bases': total_bases,
         'num_bases_greater_or_equal_to_q30': num_bases_greater_or_equal_to_q30,
-        'mean_read_length': total_bases / total_reads,
+        'mean_read_length': total_bases / total_reads if total_reads else None,
         'max_read_length': max_read_length,
         'min_read_length': min_read_length,
     }

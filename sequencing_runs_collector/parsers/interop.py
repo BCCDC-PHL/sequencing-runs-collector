@@ -1,5 +1,12 @@
-import json
+"""
+Run metrics from Illumina InterOp files, read with the `interop` library.
+"""
+
+from typing import Any, Collection
+
 import interop
+
+from sequencing_runs_collector.util import to_float, to_int
 
 summary_field_translation = {
     'ReadNumber': 'read_number',
@@ -58,182 +65,108 @@ index_summary_int_fields = set([
     'tile',
 ])
 
-def summary_nonindex(run_dir_path):
+
+# InterOp gives the 'IsIndex' field as a character code: 89 is 'Y', 78 is 'N'.
+IS_INDEX = {89: True, 78: False}
+
+
+def _translate_rows(
+    table: Any,
+    field_translation: dict[str, str],
+    int_fields: Collection[str],
+    float_fields: Collection[str] = (),
+) -> list[dict[str, Any]]:
+    """
+    Convert a table from the `interop` library to a list of dictionaries, keeping only
+    the fields in `field_translation`. Floats are rounded to 4 decimal places.
+    """
+    rows = []
+    for values in table.tolist():
+        row: dict[str, Any] = {}
+        for original_field, value in zip(table.dtype.names, values):
+            field = field_translation.get(original_field)
+            if field is None:
+                continue
+            if field in int_fields:
+                value = to_int(value)
+            elif field in float_fields:
+                value = to_float(value)
+                value = round(value, 4) if value is not None else None
+            row[field] = value
+        rows.append(row)
+
+    return rows
+
+
+def summary_nonindex(run_dir_path: str) -> dict[str, Any]:
     """
     Collect summary data for non-index reads.
 
     :param run_dir_path: Path to the top-level run directory
     :type run_dir_path: str
-    :return:
-    :rtype: dict[str, object]
+    :return: Summary over all non-index reads, or an empty dictionary if there's no data.
+    :rtype: dict[str, Any]
     """
-    summary_nonindex_ndarray = interop.summary(run_dir_path, 'NonIndex')
-
-    original_field_names = summary_nonindex_ndarray.dtype.names
-
-    summary_dict = {}
-
-    for s in summary_nonindex_ndarray.tolist():
-        summary_dict_original_field_names = dict(zip(original_field_names, s))
-        summary_dict_translated_field_names = {}
-        for original_field_name in original_field_names:
-            if original_field_name in summary_field_translation:
-                translated_field_name = summary_field_translation[original_field_name]
-                value = summary_dict_original_field_names[original_field_name]
-                if translated_field_name in summary_int_fields:
-                    try:
-                        summary_dict_translated_field_names[translated_field_name] = int(value)
-                    except ValueError as e:
-                        summary_dict_translated_field_names[translated_field_name] = None
-                elif translated_field_name in summary_float_fields:
-                    try:
-                        summary_dict_translated_field_names[translated_field_name] = round(float(value), 4)
-                    except ValueError as e:
-                        summary_dict_translated_field_names[translated_field_name] = None
-                else:
-                    summary_dict_translated_field_names[translated_field_name] = value
-        summary_dict = summary_dict_translated_field_names
-
-    return summary_dict
+    rows = _translate_rows(interop.summary(run_dir_path, 'NonIndex'), summary_field_translation, summary_int_fields, summary_float_fields)
+    return rows[-1] if rows else {}
 
 
-def summary_lane(run_dir_path):
+def summary_lane(run_dir_path: str) -> list[dict[str, Any]]:
     """
     Collect summary lane data from the run directory.
 
     :param run_dir_path: Path to the top-level run directory
     :type run_dir_path: str
-    :return:
-    :rtype: list[dict[str, object]]
+    :return: One record per read and lane. Cluster densities are in thousands per square mm.
+    :rtype: list[dict[str, Any]]
     """
-    summary_lane_ndarray = interop.summary(run_dir_path, 'Lane')
+    rows = _translate_rows(interop.summary(run_dir_path, 'Lane'), summary_field_translation, summary_int_fields)
+    for row in rows:
+        row['is_index'] = IS_INDEX.get(row['is_index'], row['is_index'])
+        for field in ('cluster_density', 'cluster_density_passed_filter'):
+            row[field] = row[field] / 1000
 
-    original_field_names = summary_lane_ndarray.dtype.names
-    summary_dicts = []
-
-    for s in summary_lane_ndarray.tolist():
-        summary_dict_original_field_names = dict(zip(original_field_names, s))
-        summary_dict_translated_field_names = {}
-        for original_field_name in original_field_names:
-            if original_field_name in summary_field_translation:
-                translated_field_name = summary_field_translation[original_field_name]
-                value = summary_dict_original_field_names[original_field_name]
-                if translated_field_name in summary_int_fields:
-                    summary_dict_translated_field_names[translated_field_name] = int(value)
-                else:
-                    summary_dict_translated_field_names[translated_field_name] = value
-        if summary_dict_translated_field_names['is_index'] == 89:
-            summary_dict_translated_field_names['is_index'] = True
-        elif summary_dict_translated_field_names['is_index'] == 78:
-            summary_dict_translated_field_names['is_index'] = False
-
-        try:
-            summary_dict_translated_field_names['cluster_density'] = summary_dict_translated_field_names['cluster_density'] / 1000
-        except ValueError as e:
-            summary_dict_translated_field_names['cluster_density'] = None
-
-        try:
-            summary_dict_translated_field_names['cluster_density_passed_filter'] = summary_dict_translated_field_names['cluster_density_passed_filter'] / 1000
-        except ValueError as e:
-            summary_dict_translated_field_names['cluster_density_passed_filter'] = None
-
-        summary_dicts.append(summary_dict_translated_field_names)
-
-    return summary_dicts
+    return rows
 
 
-def summary_read(run_dir_path):
+def summary_read(run_dir_path: str) -> list[dict[str, Any]]:
     """
     Collect summary read data from the run directory.
+    Note: not currently called by any other function.
 
     :param run_dir_path: Path to the top-level run directory
     :type run_dir_path: str
-    :return:
-    :rtype: dict[str, object]
+    :return: One record per read
+    :rtype: list[dict[str, Any]]
     """
-    summary_read_ndarray = interop.summary(run_dir_path, 'Read')
+    rows = _translate_rows(interop.summary(run_dir_path, 'Read'), summary_field_translation, summary_int_fields)
+    for row in rows:
+        row['is_index'] = IS_INDEX.get(row['is_index'], row['is_index'])
 
-    original_field_names = summary_read_ndarray.dtype.names
-    summary_dicts = []
-
-    for s in summary_read_ndarray.tolist():
-        summary_dict_original_field_names = dict(zip(original_field_names, s))
-        summary_dict_translated_field_names = {}
-        for original_field_name in original_field_names:
-            if original_field_name in summary_field_translation:
-                translated_field_name = summary_field_translation[original_field_name]
-                value = summary_dict_original_field_names[original_field_name]
-                if translated_field_name in summary_int_fields:
-                    summary_dict_translated_field_names[translated_field_name] = int(value)
-                else:
-                    summary_dict_translated_field_names[translated_field_name] = value
-        # For some reason the 'IsIndex' field has value 89 if true, 78 if false
-        if summary_dict_translated_field_names['is_index'] == 89:
-            summary_dict_translated_field_names['is_index'] = True
-        elif summary_dict_translated_field_names['is_index'] == 78:
-            summary_dict_translated_field_names['is_index'] = False
-        summary_dicts.append(summary_dict_translated_field_names)
-
-    return summary_dicts
+    return rows
 
 
-def index_summary_barcode(run_dir_path):
+def index_summary_barcode(run_dir_path: str) -> list[dict[str, Any]]:
     """
     Collect index summary barcode data from the run directory.
     Note: not currently called by any other function.
 
     :param run_dir_path: Path to the top-level run directory
     :type run_dir_path: str
-    :return:
-    :rtype: list[dict[str, object]]
+    :return: One record per barcode
+    :rtype: list[dict[str, Any]]
     """
-    index_summary_barcode_ndarray = interop.index_summary(run_dir_path, 'Barcode')
-    original_field_names = index_summary_barcode_ndarray.dtype.names
-    summary_dicts = []
-
-    for s in index_summary_barcode_ndarray.tolist():
-        summary_dict_original_field_names = dict(zip(original_field_names, s))
-        summary_dict_translated_field_names = {}
-        for original_field_name in original_field_names:
-            if original_field_name in index_summary_field_translation:
-                translated_field_name = index_summary_field_translation[original_field_name]
-                value = summary_dict_original_field_names[original_field_name]
-                if translated_field_name in index_summary_int_fields:
-                    summary_dict_translated_field_names[translated_field_name] = int(value)
-                else:
-                    summary_dict_translated_field_names[translated_field_name] = value
-
-        summary_dicts.append(summary_dict_translated_field_names)
-
-    return summary_dicts
+    return _translate_rows(interop.index_summary(run_dir_path, 'Barcode'), index_summary_field_translation, index_summary_int_fields)
 
 
-def indexing(run_dir_path):
+def indexing(run_dir_path: str) -> list[dict[str, Any]]:
     """
     Collect indexing data from the run directory.
     Note: not currently called by any other function.
 
     :param run_dir_path: Path to the top-level run directory
     :type run_dir_path: str
-    :return: Indexing data
-    :rtype: list[dict[str, object]]
+    :return: Indexing data, with one record per tile and barcode
+    :rtype: list[dict[str, Any]]
     """
-    indexing_ndarray = interop.indexing(run_dir_path)
-    original_field_names = indexing_ndarray.dtype.names
-    summary_dicts = []
-
-    for s in indexing_ndarray.tolist():
-        summary_dict_original_field_names = dict(zip(original_field_names, s))
-        summary_dict_translated_field_names = {}
-        for original_field_name in original_field_names:
-            if original_field_name in index_summary_field_translation:
-                translated_field_name = index_summary_field_translation[original_field_name]
-                value = summary_dict_original_field_names[original_field_name]
-                if translated_field_name in index_summary_int_fields:
-                    summary_dict_translated_field_names[translated_field_name] = int(value)
-                else:
-                    summary_dict_translated_field_names[translated_field_name] = value
-
-        summary_dicts.append(summary_dict_translated_field_names)
-
-    return summary_dicts
+    return _translate_rows(interop.indexing(run_dir_path), index_summary_field_translation, index_summary_int_fields)

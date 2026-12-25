@@ -1,3 +1,7 @@
+"""
+Reading data from Oxford Nanopore run directories: GridION and PromethION (P2 Solo).
+"""
+
 import glob
 import json
 import logging
@@ -5,7 +9,7 @@ import os
 import re
 
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Union
 
 # e.g. 20261204_0956_X4_FBG77531_ca158779
 GRIDION_RUN_ID_REGEX = "\\d{8}_\\d{4}_X[1-5]_[A-Z0-9]+_[a-z0-9]{8}"
@@ -17,7 +21,7 @@ PROMETHION_RUN_ID_REGEX = "\\d{8}_\\d{4}_P2S_\\d{5}-[A-Z0-9]+_[A-Z0-9]+_[a-z0-9]
 _SAMPLESHEET_PART_REGEX = re.compile(r'_part_\d+\.csv$')
 
 
-def _find_single_file(run_dir, pattern: str, exclude: Optional[re.Pattern] = None) -> Optional[Path]:
+def _find_single_file(run_dir: Union[str, os.PathLike], pattern: str, exclude: Optional[re.Pattern] = None) -> Optional[Path]:
     """
     Find the one file in the top level of a run directory matching a glob pattern.
 
@@ -27,18 +31,18 @@ def _find_single_file(run_dir, pattern: str, exclude: Optional[re.Pattern] = Non
     :return: Path to the file, or None if there isn't exactly one match.
     :rtype: Optional[Path]
     """
-    paths = sorted(glob.glob(os.path.join(run_dir, pattern)))
+    paths = sorted(glob.glob(os.path.join(glob.escape(str(run_dir)), pattern)))
     if exclude is not None:
         paths = [p for p in paths if not exclude.search(os.path.basename(p))]
     if len(paths) == 1:
         return Path(paths[0])
     if len(paths) > 1:
-        logging.error(json.dumps({
+        logging.error({
             'event_type': 'multiple_files_found',
             'run_dir': str(run_dir),
             'pattern': pattern,
             'files': [os.path.basename(p) for p in paths],
-        }))
+        })
     return None
 
 
@@ -64,6 +68,8 @@ def find_samplesheet(run_dir: Path, instrument_type: Optional[str] = None) -> Op
 
     :param run_dir: Run directory
     :type run_dir: Path
+    :param instrument_type: Not used
+    :type instrument_type: Optional[str]
     :return: Path to the samplesheet, or None if there isn't exactly one.
     :rtype: Optional[Path]
     """
@@ -76,6 +82,8 @@ def find_report_json(run_dir: Path, instrument_type: Optional[str] = None) -> Op
 
     :param run_dir: Run directory
     :type run_dir: Path
+    :param instrument_type: Not used
+    :type instrument_type: Optional[str]
     :return: Path to the report, or None if there isn't exactly one.
     :rtype: Optional[Path]
     """
@@ -94,24 +102,24 @@ def find_final_summary(run_dir: Path) -> Optional[Path]:
     return _find_single_file(run_dir, 'final_summary_*.txt')
 
 
-def parse_report_json(report_json_path: Path):
+def parse_report_json(report_json_path: Path) -> Optional[dict[str, Any]]:
     """
     Load the MinKNOW run report.
 
     :param report_json_path: Path to `report_*.json`
     :type report_json_path: Path
     :return: The report, or None if it can't be read.
-    :rtype: Optional[dict]
+    :rtype: Optional[dict[str, Any]]
     """
     try:
         with open(report_json_path, 'r') as f:
             return json.load(f)
     except (OSError, ValueError) as e:
-        logging.error(json.dumps({
+        logging.error({
             'event_type': 'invalid_report_json',
             'report_json_path': str(report_json_path),
             'error': str(e),
-        }))
+        })
         return None
 
 
@@ -135,7 +143,7 @@ def find_library_fastq_dir(fastq_dir: Path, alias: Optional[str], barcode: Optio
     return None
 
 
-def find_sequencing_summary(run_dir: Path, final_summary: Optional[dict] = None) -> Optional[Path]:
+def find_sequencing_summary(run_dir: Path, final_summary: Optional[dict[str, Any]] = None) -> Optional[Path]:
     """
     Find the MinKNOW per-read sequencing summary. Uses the filename recorded in the
     final summary if there is one, otherwise `sequencing_summary_*.txt`.
@@ -143,7 +151,7 @@ def find_sequencing_summary(run_dir: Path, final_summary: Optional[dict] = None)
     :param run_dir: Run directory
     :type run_dir: Path
     :param final_summary: Parsed final summary
-    :type final_summary: Optional[dict]
+    :type final_summary: Optional[dict[str, Any]]
     :return: Path to the sequencing summary, or None if not found.
     :rtype: Optional[Path]
     """
@@ -155,7 +163,7 @@ def find_sequencing_summary(run_dir: Path, final_summary: Optional[dict] = None)
     return _find_single_file(run_dir, 'sequencing_summary_*.txt')
 
 
-def _n50(length_counts: dict) -> Optional[int]:
+def _n50(length_counts: dict[int, int]) -> Optional[int]:
     """
     :param length_counts: Read length -> number of reads with that length
     :return: The length L such that reads of length >= L hold at least half the bases.
@@ -171,7 +179,7 @@ def _n50(length_counts: dict) -> Optional[int]:
     return None
 
 
-def summarize_reads_by_barcode(sequencing_summary_path: Path, barcodes: Optional[set] = None) -> Optional[dict]:
+def summarize_reads_by_barcode(sequencing_summary_path: Path, barcodes: Optional[set[str]] = None) -> Optional[dict[str, dict[str, Any]]]:
     """
     Summarize reads per barcode from a MinKNOW sequencing summary, in one streaming pass.
     The file has one row per read and can be many GB, so only running totals and a
@@ -184,21 +192,21 @@ def summarize_reads_by_barcode(sequencing_summary_path: Path, barcodes: Optional
     :return: Barcode -> stats with keys [num_reads_passed_filter, num_reads_failed_filter,
              num_bases_passed_filter, num_bases_failed_filter, read_n50_passed_filter,
              mean_read_qscore_passed_filter], or None if the file can't be read.
-    :rtype: Optional[dict[str, dict[str, object]]]
+    :rtype: Optional[dict[str, dict[str, Any]]]
     """
     required_columns = ['barcode_arrangement', 'passes_filtering', 'sequence_length_template', 'mean_qscore_template']
-    totals = {}
+    totals: dict[str, dict[str, Any]] = {}
     num_malformed_lines = 0
     try:
         with open(sequencing_summary_path, 'r') as f:
             header = f.readline().rstrip('\n').split('\t')
             missing = [c for c in required_columns if c not in header]
             if missing:
-                logging.error(json.dumps({
+                logging.error({
                     'event_type': 'sequencing_summary_missing_columns',
                     'sequencing_summary_path': str(sequencing_summary_path),
                     'missing_columns': missing,
-                }))
+                })
                 return None
             barcode_idx, pass_idx, length_idx, qscore_idx = (header.index(c) for c in required_columns)
             max_idx = max(barcode_idx, pass_idx, length_idx, qscore_idx)
@@ -230,19 +238,19 @@ def summarize_reads_by_barcode(sequencing_summary_path: Path, barcodes: Optional
                     t['reads_fail'] += 1
                     t['bases_fail'] += length
     except OSError as e:
-        logging.error(json.dumps({
+        logging.error({
             'event_type': 'sequencing_summary_unreadable',
             'sequencing_summary_path': str(sequencing_summary_path),
             'error': str(e),
-        }))
+        })
         return None
 
     if num_malformed_lines:
-        logging.warning(json.dumps({
+        logging.warning({
             'event_type': 'sequencing_summary_malformed_lines',
             'sequencing_summary_path': str(sequencing_summary_path),
             'num_malformed_lines': num_malformed_lines,
-        }))
+        })
 
     summary = {}
     for barcode, t in totals.items():

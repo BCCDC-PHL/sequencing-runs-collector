@@ -1,68 +1,51 @@
-import json
+"""
+Parser for Illumina's `RunParameters.xml`. Not currently used by the collector.
+"""
+
+import os
+
+from typing import Any, Union
+
 import xmltodict
 
-def parse_run_parameters(run_parameters_path):
+from sequencing_runs_collector.util import as_list, to_int
+
+IS_INDEXED_READ = {'Y': True, 'N': False}
+
+
+def parse_run_parameters(run_parameters_path: Union[str, os.PathLike]) -> dict[str, Any]:
     """
+    Parse `RunParameters.xml` from a MiSeq (which lists the reads) or a NextSeq (which
+    has the number of completed cycles for each read).
+
+    :param run_parameters_path: Path to the file
+    :type run_parameters_path: Union[str, os.PathLike]
+    :return: Dictionary with `experiment_name`, and either `reads` or `completed_cycles`. Missing values are None.
+    :rtype: dict[str, Any]
     """
-    selected_run_parameters = {
-        'experiment_name': None,
-    }
-    doc = None
     with open(run_parameters_path) as f:
         doc = xmltodict.parse(f.read(), process_namespaces=True)
 
-    if doc is not None and 'RunParameters' in doc:
-        run_parameters = doc['RunParameters']
-        experiment_name = run_parameters.get('ExperimentName', None)
-        selected_run_parameters['experiment_name'] = experiment_name
-        if 'Reads' in run_parameters:
-            selected_run_parameters['reads'] = []
-            for read in run_parameters['Reads']['RunInfoRead']:
-                r = {
-                    'number': None,
-                    'num_cycles': None,
-                    'is_indexed_read': None,
-                }
-                try:
-                    r['number'] = int(read['@Number'])
-                except ValueError as e:
-                    pass
-                try:
-                    r['num_cycles'] = int(read['@NumCycles'])
-                except ValueError as e:
-                    pass
-                if read['@IsIndexedRead'] == "Y":
-                    r['is_indexed_read'] = True
-                elif read['@IsIndexedRead'] == "N":
-                    r['is_indexed_read'] = False
-                selected_run_parameters['reads'].append(r)
-        elif 'CompletedCycles' in run_parameters:
-            completed_cycles = run_parameters['CompletedCycles']
-            selected_run_parameters['completed_cycles'] = {}
-            c = {
-                'read_1': None,
-                'index_1': None,
-                'index_2': None,
-                'read_2': None,
+    run_parameters = doc.get('RunParameters') or {}
+    selected_run_parameters: dict[str, Any] = {
+        'experiment_name': run_parameters.get('ExperimentName'),
+    }
+    if 'Reads' in run_parameters:
+        selected_run_parameters['reads'] = [
+            {
+                'number': to_int(read.get('@Number')),
+                'num_cycles': to_int(read.get('@NumCycles')),
+                'is_indexed_read': IS_INDEXED_READ.get(read.get('@IsIndexedRead')),
             }
-            try:
-                c['read_1'] = int(completed_cycles.get('Read1', None))
-            except ValueError as e:
-                pass
-            try:
-                c['index_1'] = int(completed_cycles.get('Index1', None))
-            except ValueError as e:
-                pass
-            try:
-                c['index_2'] = int(completed_cycles.get('Index2', None))
-            except ValueError as e:
-                pass
-            try:
-                c['read_2'] = int(completed_cycles.get('Read2', None))
-            except ValueError as e:
-                pass
-            selected_run_parameters['completed_cycles'] = c
+            for read in as_list((run_parameters['Reads'] or {}).get('RunInfoRead'))
+        ]
+    elif 'CompletedCycles' in run_parameters:
+        completed_cycles = run_parameters['CompletedCycles'] or {}
+        selected_run_parameters['completed_cycles'] = {
+            'read_1': to_int(completed_cycles.get('Read1')),
+            'index_1': to_int(completed_cycles.get('Index1')),
+            'index_2': to_int(completed_cycles.get('Index2')),
+            'read_2': to_int(completed_cycles.get('Read2')),
+        }
 
     return selected_run_parameters
-                
-        

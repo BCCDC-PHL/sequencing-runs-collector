@@ -1,65 +1,47 @@
-import json
+"""
+Parser for the MiSeq's `GenerateFASTQRunStatistics.xml`. Not currently used by the collector.
+"""
+
+import os
+
+from typing import Any, Union
+
 import xmltodict
 
-def parse_generate_fastq_run_statistics(generate_fastq_run_statistics_path):
-    generate_fastq_run_statistics = {}
-    doc = None
+from sequencing_runs_collector.util import as_list, to_int
+
+
+def parse_generate_fastq_run_statistics(generate_fastq_run_statistics_path: Union[str, os.PathLike]) -> dict[str, Any]:
+    """
+    Parse `GenerateFASTQRunStatistics.xml`.
+
+    :param generate_fastq_run_statistics_path: Path to the file
+    :type generate_fastq_run_statistics_path: Union[str, os.PathLike]
+    :return: Dictionary with `run_stats` (cluster counts for the run) and `sample_stats`
+             (a list of cluster counts for each sample). Missing values are None.
+    :rtype: dict[str, Any]
+    """
     with open(generate_fastq_run_statistics_path) as f:
         doc = xmltodict.parse(f.read(), process_namespaces=True)
 
-    if doc is not None:
-        generate_fastq_run_statistics['run_stats'] = {
-            'num_clusters_raw': None,
-            'num_clusters_passed_filter': None,
-            'num_unindexed_clusters': None,
-            'num_unindexed_clusters_passed_filter': None,
-        }
-        generate_fastq_run_statistics['sample_stats'] = []
-        if 'StatisticsGenerateFASTQ' in doc and 'RunStats' in doc['StatisticsGenerateFASTQ']:
-            if 'NumberOfClustersRaw' in doc['StatisticsGenerateFASTQ']['RunStats']:
-                try:
-                    generate_fastq_run_statistics['run_stats']['num_clusters_raw'] = int(doc['StatisticsGenerateFASTQ']['RunStats']['NumberOfClustersRaw'])
-                except ValueError as e:
-                    pass
-            if 'NumberOfClustersPF' in doc['StatisticsGenerateFASTQ']['RunStats']:
-                try:
-                    generate_fastq_run_statistics['run_stats']['num_clusters_passed_filter'] = int(doc['StatisticsGenerateFASTQ']['RunStats']['NumberOfClustersPF'])
-                except ValueError as e:
-                    pass
-            if 'NumberOfUnindexedClusters' in doc['StatisticsGenerateFASTQ']['RunStats']:
-                try:
-                    generate_fastq_run_statistics['run_stats']['num_unindexed_clusters'] = int(doc['StatisticsGenerateFASTQ']['RunStats']['NumberOfUnindexedClusters'])
-                except ValueError as e:
-                    pass
-            if 'NumberOfUnindexedClustersPF' in doc['StatisticsGenerateFASTQ']['RunStats']:
-                try:
-                    generate_fastq_run_statistics['run_stats']['num_unindexed_clusters_passed_filter'] = int(doc['StatisticsGenerateFASTQ']['RunStats']['NumberOfUnindexedClustersPF'])
-                except ValueError as e:
-                    pass
+    statistics = doc.get('StatisticsGenerateFASTQ') or {}
+    run_stats = statistics.get('RunStats') or {}
+    overall_samples = statistics.get('OverallSamples') or {}
 
-        if 'StatisticsGenerateFASTQ' in doc and 'OverallSamples' in doc['StatisticsGenerateFASTQ']:
-            if 'SummarizedSampleStatistics' in doc['StatisticsGenerateFASTQ']['OverallSamples']:
-                for sample_stats_record in doc['StatisticsGenerateFASTQ']['OverallSamples']['SummarizedSampleStatistics']:
-                    sample_stats = {
-                        'sample_name': None,
-                        'sample_id': None,
-                        'num_clusters_raw': None,
-                        'num_clusters_passed_filter': None,
-                    }
-                    if 'SampleName' in sample_stats_record:
-                        sample_stats['sample_name'] = sample_stats_record['SampleName']
-                    if 'SampleID' in sample_stats_record:
-                        sample_stats['sample_id'] = sample_stats_record['SampleID']
-                    if 'NumberOfClustersRaw' in sample_stats_record:
-                        try:
-                            sample_stats['num_clusters_raw'] = int(sample_stats_record['NumberOfClustersRaw'])
-                        except ValueError as e:
-                            pass
-                    if 'NumberOfClustersPF' in sample_stats_record:
-                        try:
-                            sample_stats['num_clusters_passed_filter'] = int(sample_stats_record['NumberOfClustersPF'])
-                        except ValueError as e:
-                            pass
-                    generate_fastq_run_statistics['sample_stats'].append(sample_stats)
-
-    return generate_fastq_run_statistics
+    return {
+        'run_stats': {
+            'num_clusters_raw': to_int(run_stats.get('NumberOfClustersRaw')),
+            'num_clusters_passed_filter': to_int(run_stats.get('NumberOfClustersPF')),
+            'num_unindexed_clusters': to_int(run_stats.get('NumberOfUnindexedClusters')),
+            'num_unindexed_clusters_passed_filter': to_int(run_stats.get('NumberOfUnindexedClustersPF')),
+        },
+        'sample_stats': [
+            {
+                'sample_name': sample.get('SampleName'),
+                'sample_id': sample.get('SampleID'),
+                'num_clusters_raw': to_int(sample.get('NumberOfClustersRaw')),
+                'num_clusters_passed_filter': to_int(sample.get('NumberOfClustersPF')),
+            }
+            for sample in as_list(overall_samples.get('SummarizedSampleStatistics'))
+        ],
+    }

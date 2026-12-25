@@ -226,9 +226,7 @@ class TestCollectSingleRunOutputDir(unittest.TestCase):
         from unittest import mock
         import sequencing_runs_collector.collect_single_run as collect_single_run
         with mock.patch.object(sys, 'argv', ['collect-single-run'] + argv):
-            with self.assertRaises(SystemExit) as exit_info:
-                collect_single_run.main()
-        return exit_info.exception.code
+            return collect_single_run.main()
 
     def test_output_dir_gets_run_files_directly(self):
         with tempfile.TemporaryDirectory() as tmp:

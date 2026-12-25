@@ -1,18 +1,25 @@
+"""
+Basic statistics for a single FASTQ file. Not currently used by the collector.
+"""
+
+from typing import Optional, Union
+
 import pyfastx
 
-def collect_fastq_stats(fastq_path):
+
+def collect_fastq_stats(fastq_path: str) -> dict[str, Union[int, float, None]]:
     """
     Collect a set of statistics from a fastq file.
 
-    :param fastq_path:
+    :param fastq_path: Path to the FASTQ file
     :type fastq_path: str
-    :return:
-    :rtype: dict[str, object]
+    :return: Read and base counts, and read lengths. The mean and minimum length are None if there are no reads.
+    :rtype: dict[str, Union[int, float, None]]
     """
     total_reads = 0
     total_bases = 0
     num_bases_greater_or_equal_to_q30 = 0
-    min_read_length = None
+    min_read_length: Optional[int] = None
     max_read_length = 0
 
     fq = pyfastx.Fastx(fastq_path)
@@ -33,7 +40,7 @@ def collect_fastq_stats(fastq_path):
         'total_reads': total_reads,
         'total_bases': total_bases,
         'num_bases_greater_or_equal_to_q30': num_bases_greater_or_equal_to_q30,
-        'mean_read_length': total_bases / total_reads,
+        'mean_read_length': total_bases / total_reads if total_reads else None,
         'max_read_length': max_read_length,
         'min_read_length': min_read_length,
     }

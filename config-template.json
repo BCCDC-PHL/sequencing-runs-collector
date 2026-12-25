@@ -3,7 +3,6 @@
 	"/path/to/runs",
 	"/path/to/more/runs"
     ],
-    "local_timezone": "America/Vancouver",
     "project_id_translation_file": "project_id_translation.csv",
     "scan_interval_seconds": 10,
     "collect_fastq_stats": true,

@@ -19,10 +19,12 @@ import sys
 
 from collections import Counter
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Union
 
 import sequencing_runs_collector.config
 import sequencing_runs_collector.core as core
+
+from sequencing_runs_collector.jsonl_logging import configure_logging
 
 LEGACY_COUNTS_SUFFIX = '_num_libraries_by_project_id.csv'
 NO_PROJECT_ID = '_NONE_'
@@ -34,16 +36,22 @@ YVR_WASTEWATER_PROJECT_ID = 'covid19-wastewater_production-yvr'
 YVR_LIBRARY_ID_PREFIX = 'YVR'
 
 
-def _read_csv(path) -> list[dict[str, str]]:
+def _read_csv(path: Union[str, os.PathLike]) -> list[dict[str, str]]:
+    """
+    Read all rows of a CSV file.
+    """
     with open(path, 'r', newline='') as f:
         return list(csv.DictReader(f))
 
 
-def _log(level, event_type, **fields):
-    logging.log(level, json.dumps({'event_type': event_type, **fields}))
+def _log(level: int, event_type: str, **fields: Any) -> None:
+    """
+    Log an event, with any extra fields to include.
+    """
+    logging.log(level, {'event_type': event_type, **fields})
 
 
-def _budget_project_id(library: dict, project_id_translation: dict) -> str:
+def _budget_project_id(library: dict[str, str], project_id_translation: dict[str, str]) -> str:
     """
     Translation is applied here, starting from the samplesheet's project ID, so
     that changes to the translation file also reach runs collected before them.
@@ -60,7 +68,8 @@ def _read_illumina_libraries(run_output_dir: Path) -> list[dict[str, str]]:
     Libraries from the run's latest demultiplexing that has any. A run may be
     demultiplexed several times, but its libraries were only sequenced once.
     """
-    def demultiplexing_num(path):
+    def demultiplexing_num(path: Path) -> int:
+        """Get the number from the name of the demultiplexing's directory, or -1 if there isn't one."""
         match = re.search(r'-DEMUX-(\d+)$', path.parent.name)
         return int(match.group(1)) if match else -1
 
@@ -72,11 +81,18 @@ def _read_illumina_libraries(run_output_dir: Path) -> list[dict[str, str]]:
     return []
 
 
-def read_collected_run(run_output_dir: Path, instrument_type: str, project_id_translation: dict) -> dict:
+def read_collected_run(run_output_dir: Path, instrument_type: str, project_id_translation: dict[str, str]) -> dict[str, Any]:
     """
     Read one run from the collector's output.
 
+    :param run_output_dir: The run's output directory, named with its sequencing run ID
+    :type run_output_dir: Path
+    :param instrument_type: `ILLUMINA` or `NANOPORE`
+    :type instrument_type: str
+    :param project_id_translation: Translated project IDs, by samplesheet project ID
+    :type project_id_translation: dict[str, str]
     :return: Run info, with `counts`: a Counter of libraries by project ID.
+    :rtype: dict[str, Any]
     """
     run_id = run_output_dir.name
     if instrument_type == 'ILLUMINA':
@@ -94,21 +110,51 @@ def read_collected_run(run_output_dir: Path, instrument_type: str, project_id_tr
     }
 
 
-def read_collected_runs(collector_output_dir: Path, instrument_types: list[str], project_id_translation: dict) -> dict[str, dict]:
+def read_collected_runs(collector_output_dir: Path, instrument_types: list[str], project_id_translation: dict[str, str]) -> dict[str, dict[str, Any]]:
+    """
+    Read all runs from the collector's output.
+
+    :param collector_output_dir: The collector's `output_directory`
+    :type collector_output_dir: Path
+    :param instrument_types: Types to include: `ILLUMINA`, `NANOPORE`, or both
+    :type instrument_types: list[str]
+    :param project_id_translation: Translated project IDs, by samplesheet project ID
+    :type project_id_translation: dict[str, str]
+    :return: Run info with `counts`, by sequencing run ID
+    :rtype: dict[str, dict[str, Any]]
+    :raises ValueError: If a run can't be read.
+    """
     runs = {}
     for instrument_type in instrument_types:
         for run_output_dir in sorted((collector_output_dir / instrument_type.lower()).glob('*')):
             # Dirs starting with '.' are partial output from a run being collected.
             if run_output_dir.name.startswith('.') or not run_output_dir.is_dir():
                 continue
-            runs[run_output_dir.name] = read_collected_run(run_output_dir, instrument_type, project_id_translation)
+            # Eg. a renamed copy of a run's output, which would count its libraries twice.
+            if core.get_instrument_info_by_sequencing_run_id(run_output_dir.name)['instrument_type'] != instrument_type:
+                _log(logging.WARNING, 'budget_tracker_unrecognized_run_id', path=str(run_output_dir))
+                continue
+            try:
+                runs[run_output_dir.name] = read_collected_run(run_output_dir, instrument_type, project_id_translation)
+            except (OSError, KeyError, IndexError) as e:
+                raise ValueError(f"Couldn't read collected run {run_output_dir}: {e!r}") from e
     return runs
 
 
-def read_legacy_runs(legacy_counts_dir: Path, instrument_types: list[str], project_id_translation: dict) -> dict[str, dict]:
+def read_legacy_runs(legacy_counts_dir: Path, instrument_types: list[str], project_id_translation: dict[str, str]) -> dict[str, dict[str, Any]]:
     """
     Read the per-run CSVs written by the older `summarize-sequenced-libraries`
     scripts, from `legacy_counts_dir` or its immediate subdirectories.
+
+    :param legacy_counts_dir: Directory that contains the CSVs
+    :type legacy_counts_dir: Path
+    :param instrument_types: Types to include: `ILLUMINA`, `NANOPORE`, or both
+    :type instrument_types: list[str]
+    :param project_id_translation: Translated project IDs, by samplesheet project ID
+    :type project_id_translation: dict[str, str]
+    :return: Run info with `counts`, by sequencing run ID
+    :rtype: dict[str, dict[str, Any]]
+    :raises FileNotFoundError: If the directory doesn't exist.
     """
     if not legacy_counts_dir.is_dir():
         raise FileNotFoundError(f"legacy_counts_directory not found: {legacy_counts_dir}")
@@ -123,7 +169,7 @@ def read_legacy_runs(legacy_counts_dir: Path, instrument_types: list[str], proje
         rows = _read_csv(path)
         if not rows:
             continue
-        counts = Counter()
+        counts: Counter[str] = Counter()
         for row in rows:
             project_id = row['project_id'].strip()
             counts[project_id_translation.get(project_id, project_id) or NO_PROJECT_ID] += int(row['num_sequenced_libraries'])
@@ -137,10 +183,17 @@ def read_legacy_runs(legacy_counts_dir: Path, instrument_types: list[str], proje
     return runs
 
 
-def merge_runs(collected: dict[str, dict], legacy: dict[str, dict]) -> dict[str, dict]:
+def merge_runs(collected: dict[str, dict[str, Any]], legacy: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """
     Collected runs take precedence over legacy ones, unless no libraries were
     collected. Differences are logged, so the two can be compared.
+
+    :param collected: Runs from the collector's output
+    :type collected: dict[str, dict[str, Any]]
+    :param legacy: Runs from the older scripts' output
+    :type legacy: dict[str, dict[str, Any]]
+    :return: All runs that have libraries, by sequencing run ID
+    :rtype: dict[str, dict[str, Any]]
     """
     runs = {**legacy, **collected}
     for run_id, run in collected.items():
@@ -157,7 +210,7 @@ def merge_runs(collected: dict[str, dict], legacy: dict[str, dict]) -> dict[str,
     return {run_id: run for run_id, run in runs.items() if run['counts']}
 
 
-def _write_json(path: Path, data):
+def _write_json(path: Path, data: Any) -> None:
     """Write via a temporary file, so the site never loads a partial one."""
     tmp_path = path.with_name(f".{path.name}.tmp")
     with open(tmp_path, 'w') as f:
@@ -166,11 +219,17 @@ def _write_json(path: Path, data):
     os.replace(tmp_path, path)
 
 
-def export(config: dict) -> None:
+def export(config: dict[str, Any]) -> None:
     """
     Write the budget tracker's JSON files, as set by the config's
-    `budget_tracker` section. Raises an exception, leaving any existing files
-    alone, if there's nothing to write or some of the input can't be read.
+    `budget_tracker` section. Any existing files are left alone if it fails.
+
+    :param config: Application config
+    :type config: dict[str, Any]
+    :return: None
+    :rtype: None
+    :raises OSError: If some of the input can't be read, or the output can't be written.
+    :raises ValueError: If there are no libraries to write, or the input or config is invalid.
     """
     settings = config['budget_tracker']
     output_dir = Path(settings['output_directory'])
@@ -188,7 +247,7 @@ def export(config: dict) -> None:
         raise ValueError(f"No sequenced libraries found under {config['output_directory']}")
 
     runs_out = []
-    by_month = Counter()
+    by_month: Counter[tuple[str, str]] = Counter()
     for run in sorted(runs.values(), key=lambda r: (r['sequencing_run_date'], r['sequencing_run_id'])):
         counts = run['counts']
         runs_out.append({
@@ -209,10 +268,15 @@ def export(config: dict) -> None:
          num_runs=len(runs_out), num_collected_runs=len(collected), num_legacy_runs=len(legacy))
 
 
-def export_state(config: dict) -> Optional[str]:
+def export_state(config: dict[str, Any]) -> Optional[str]:
     """
-    The config that affects the export, as a comparable value. The daemon
-    exports again when this changes. None if the export isn't configured.
+    The config that affects the export, as a comparable value. The collector
+    exports again when this changes.
+
+    :param config: Application config
+    :type config: dict[str, Any]
+    :return: Comparable value, or None if the export isn't configured.
+    :rtype: Optional[str]
     """
     if not config.get('budget_tracker'):
         return None
@@ -220,27 +284,42 @@ def export_state(config: dict) -> Optional[str]:
     return json.dumps({k: config.get(k) for k in keys}, sort_keys=True)
 
 
-def main():
-    # Imported here since __main__ imports this module.
-    from sequencing_runs_collector.__main__ import LOG_FORMAT
+def make_parser() -> argparse.ArgumentParser:
+    """
+    Make the command-line argument parser.
 
-    parser = argparse.ArgumentParser(description="Write the sequencing budget tracker site's JSON files from runs that have already been collected.")
+    :return: Argument parser
+    :rtype: argparse.ArgumentParser
+    """
+    parser = argparse.ArgumentParser(prog='export-budget-tracker', description="Write the sequencing budget tracker site's JSON files from runs that have already been collected.")
     parser.add_argument('-c', '--config', required=True, help="The collector's config file")
     parser.add_argument('-o', '--output-dir', help="Write here instead of the config's budget_tracker.output_directory")
+    return parser
+
+
+def main() -> int:
+    """
+    Run the export from the command line.
+
+    :return: Exit status
+    :rtype: int
+    """
+    parser = make_parser()
     args = parser.parse_args()
-    logging.basicConfig(format=LOG_FORMAT, datefmt='%Y-%m-%dT%H:%M:%S', encoding='utf-8', level=logging.INFO)
+    configure_logging()
 
     try:
-        config = sequencing_runs_collector.config.load_config(args.config)
+        config = sequencing_runs_collector.config.load_config(args.config, ['output_directory'])
         if args.output_dir:
             config['budget_tracker'] = {**(config.get('budget_tracker') or {}), 'output_directory': args.output_dir}
         if not config.get('budget_tracker'):
             parser.error("the config has no budget_tracker section, so --output-dir is required")
         export(config)
-    except (OSError, ValueError, KeyError, IndexError) as e:
-        _log(logging.ERROR, 'budget_tracker_export_failed', error=repr(e))
-        sys.exit(1)
+    except Exception:
+        logging.exception({'event_type': 'budget_tracker_export_failed'})
+        return 1
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
