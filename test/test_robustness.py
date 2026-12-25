@@ -168,6 +168,10 @@ class TestService(TempDirTestCase):
         self.addCleanup(process.stderr.close)
         self.addCleanup(process.wait)
         self.addCleanup(process.kill)
+        # Don't wait forever for its log to end if something goes wrong.
+        timer = threading.Timer(30, process.kill)
+        self.addCleanup(timer.cancel)
+        timer.start()
         return process
 
     def events(self, process, on_event=lambda event_type: None):
@@ -229,6 +233,27 @@ class TestService(TempDirTestCase):
         make_i100_run(str(self.runs))
         self.write_config()
         process = self.start(script=SLOW_COLLECTOR)
+        self.events(process, lambda e: process.send_signal(signal.SIGTERM) if e in ('collecting', 'shutdown_requested') else None)
+        self.assertEqual(process.wait(timeout=30), -signal.SIGTERM)
+
+    def test_second_signal_right_after_the_first(self):
+        # The main thread is in a call that signal handlers can't interrupt when the first signal arrives,
+        # so it can't get ready for the second one until that's finished.
+        self.write_config()
+        busy_collector = """
+import hashlib, logging, sys, time
+import sequencing_runs_collector.__main__ as service
+
+def run_scan(config_path, config, stop):
+    logging.info({'event_type': 'collecting'})
+    hashlib.pbkdf2_hmac('sha256', b'x', b'x', 1000000)
+    time.sleep(20)
+    return config, 0
+
+service.run_scan = run_scan
+sys.exit(service.main())
+"""
+        process = self.start(script=busy_collector)
         self.events(process, lambda e: process.send_signal(signal.SIGTERM) if e in ('collecting', 'shutdown_requested') else None)
         self.assertEqual(process.wait(timeout=30), -signal.SIGTERM)
 

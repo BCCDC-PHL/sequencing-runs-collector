@@ -13,6 +13,7 @@ import os
 import signal
 import sys
 import threading
+import time
 
 from typing import Any, Optional
 
@@ -49,20 +50,25 @@ def install_signal_handlers() -> threading.Event:
     os.set_blocking(write_fd, False)
     signal.set_wakeup_fd(write_fd)
 
+    def restore_default_handlers(signum: int, frame: Any) -> None:
+        """Let a second signal stop the process."""
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
     def wait_for_signal() -> None:
         """Request a shutdown when the first signal arrives."""
         signum = os.read(read_fd, 1)[0]
+        # Until the default handlers are restored, a second signal would be ignored. That's normally done
+        # right away, but not if the main thread is busy or about to wait, so don't hold up the shutdown for it.
+        deadline = time.monotonic() + 1
+        while signal.getsignal(signum) is restore_default_handlers and time.monotonic() < deadline:
+            time.sleep(0.01)
         try:
             logging.info({"event_type": "shutdown_requested", "signal": signal.Signals(signum).name})
         finally:
             stop.set()
 
     threading.Thread(target=wait_for_signal, daemon=True).start()
-
-    def restore_default_handlers(signum: int, frame: Any) -> None:
-        """Let a second signal stop the process."""
-        signal.signal(signal.SIGINT, signal.default_int_handler)
-        signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
     signal.signal(signal.SIGINT, restore_default_handlers)
     signal.signal(signal.SIGTERM, restore_default_handlers)
