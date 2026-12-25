@@ -182,6 +182,11 @@ def find_samplesheet(demultiplexing_output_dir, instrument_model):
             samplesheet_path = expected_samplesheet_path
     elif instrument_model == 'NEXTSEQ':
         samplesheets = glob.glob(os.path.join(demultiplexing_output_dir, 'Data', 'SampleSheet*.csv'))
+        if len(samplesheets) == 0:
+            # SampleSheets for research runs aren't always named
+            # 'SampleSheet*.csv'. The only other CSVs here are DRAGEN's.
+            other_csvs = glob.glob(os.path.join(demultiplexing_output_dir, 'Data', '*.csv'))
+            samplesheets = sorted(p for p in other_csvs if 'dragen' not in os.path.basename(p).lower())
         if len(samplesheets) > 0:
             # There should be only one SampleSheet here.
             # We arbitrarily take the first if there are multiple.

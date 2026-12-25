@@ -23,6 +23,7 @@ setup(
     entry_points = {
         'console_scripts': [
             "sequencing-runs-collector = sequencing_runs_collector.__main__:main",
+            "export-budget-tracker = sequencing_runs_collector.budget_tracker:main",
             "collect-single-run = sequencing_runs_collector.collect_single_run:main",
         ],
     }
