@@ -1,0 +1,85 @@
+site_name: sequencing-runs-collector
+site_description: Collects data from the output directories of Illumina and Oxford Nanopore sequencers
+site_url: https://bccdc-phl.github.io/sequencing-runs-collector/
+repo_url: https://github.com/BCCDC-PHL/sequencing-runs-collector
+repo_name: BCCDC-PHL/sequencing-runs-collector
+
+# Build helpers that live in docs/ but aren't pages.
+exclude_docs: |
+  *.py
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - content.code.copy
+    - search.suggest
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.highlight
+  - pymdownx.inlinehilite
+
+plugins:
+  - search
+  - gen-files:
+      scripts:
+        - docs/gen_reference.py
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [.]
+          options:
+            docstring_style: sphinx
+            # Our docstrings have types as well as the annotations, which would each cause a warning.
+            docstring_options:
+              warnings: false
+            show_source: false
+            show_root_heading: true
+            members_order: source
+            separate_signature: true
+
+nav:
+  - Home: index.md
+  - Getting started: getting-started.md
+  - Guides:
+      - Running as a service: guides/service.md
+      - Feeding the budget tracker: guides/budget-tracker.md
+  - Reference:
+      - Configuration: reference/configuration.md
+      - Output files: reference/outputs.md
+      - Logs: reference/logs.md
+      - Command line: reference/cli.md
+      - Python API:
+          - core: reference/api/core.md
+          - illumina: reference/api/illumina.md
+          - nanopore: reference/api/nanopore.md
+          - budget_tracker: reference/api/budget_tracker.md
+          - config: reference/api/config.md
+          - jsonl_logging: reference/api/jsonl_logging.md
+          - parsers: reference/api/parsers.md
+          - util: reference/api/util.md

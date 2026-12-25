@@ -1,8 +1,14 @@
+"""
+Parsers for the files that MinKNOW writes to an Oxford Nanopore run directory.
+"""
+
 import datetime
-import json
+import os
 import re
 
-from typing import Optional
+from typing import Any, Optional, Union
+
+from sequencing_runs_collector.util import to_float, to_int
 
 
 def _parse_minknow_timestamp(timestamp: Optional[str]) -> Optional[datetime.datetime]:
@@ -32,8 +38,15 @@ def _parse_minknow_timestamp(timestamp: Optional[str]) -> Optional[datetime.date
         return None
 
 
-def parse_final_summary(final_summary_path):
+def parse_final_summary(final_summary_path: Union[str, os.PathLike]) -> dict[str, Any]:
     """
+    Parse `final_summary_*.txt`, which has one `key=value` pair per line. Some keys are
+    renamed to match the names used elsewhere.
+
+    :param final_summary_path: Path to the final summary
+    :type final_summary_path: Union[str, os.PathLike]
+    :return: Final summary. Expected values that are missing or invalid are None.
+    :rtype: dict[str, Any]
     """
     int_fields = [
         'fast5_files_in_final_dest',
@@ -49,7 +62,7 @@ def parse_final_summary(final_summary_path):
         'acquisition_stopped',
         'processing_stopped',
     ]
-    final_summary = {}
+    final_summary: dict[str, Any] = {}
     with open(final_summary_path, 'r') as f:
         for line in f:
             if '=' not in line:
@@ -59,26 +72,20 @@ def parse_final_summary(final_summary_path):
         for field in int_fields:
             try:
                 final_summary[field] = int(final_summary[field])
-            except ValueError as e:
-                final_summary[field] = None
-            except KeyError as e:
+            except (KeyError, ValueError):
                 final_summary[field] = None
 
         for field in bool_fields:
             try:
                 # bool("False") is True, so compare the string explicitly.
                 final_summary[field] = final_summary[field].strip().lower() in ('true', '1', 'yes')
-            except ValueError as e:
-                final_summary[field] = None
-            except KeyError as e:
+            except (KeyError, ValueError):
                 final_summary[field] = None
 
         for field in datetime_fields:
             try:
                 final_summary[field] = str(datetime.datetime.fromisoformat(final_summary[field]))
-            except ValueError as e:
-                final_summary[field] = None
-            except KeyError as e:
+            except (KeyError, ValueError):
                 final_summary[field] = None
 
         # Adjust a few field names to better match our db schema
@@ -99,26 +106,18 @@ def parse_final_summary(final_summary_path):
     return final_summary
 
 
-def _to_int(value) -> Optional[int]:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _to_float(value) -> Optional[float]:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def _timestamp_str(timestamp: Optional[str]) -> Optional[str]:
+    """
+    :return: The timestamp in ISO 8601 format, with a space instead of the `T`, or None if it can't be parsed.
+    """
     parsed = _parse_minknow_timestamp(timestamp)
     return str(parsed) if parsed is not None else None
 
 
 def _percent(numerator: Optional[int], denominator: Optional[int]) -> Optional[float]:
+    """
+    :return: Percentage, or None if either value is missing or the denominator is 0.
+    """
     if numerator is None or not denominator:
         return None
     return numerator / denominator * 100
@@ -144,17 +143,17 @@ def _yield_counts(acquisition: dict) -> Optional[dict]:
     yield_summary = acquisition.get('acquisition_run_info', {}).get('yield_summary')
     if not isinstance(yield_summary, dict):
         return None
-    return {field: _to_int(yield_summary.get(field, 0)) for field in _YIELD_COUNT_FIELDS}
+    return {field: to_int(yield_summary.get(field, 0)) for field in _YIELD_COUNT_FIELDS}
 
 
-def collect_run_info_from_run_report(run_report: dict) -> dict:
+def collect_run_info_from_run_report(run_report: dict) -> dict[str, Any]:
     """
     Collect run-level info from a MinKNOW run report.
 
     :param run_report: Parsed `report_*.json`
     :type run_report: dict
     :return: Run info. Missing values are None.
-    :rtype: dict[str, object]
+    :rtype: dict[str, Any]
     """
     protocol_run_info = run_report.get('protocol_run_info', {}) or {}
     flow_cell = protocol_run_info.get('flow_cell', {}) or {}
@@ -165,7 +164,7 @@ def collect_run_info_from_run_report(run_report: dict) -> dict:
     return {
         'flowcell_id': flow_cell.get('flow_cell_id') or flow_cell.get('user_specified_flow_cell_id') or None,
         'flowcell_product_code': flow_cell.get('product_code') or flow_cell.get('user_specified_product_code') or None,
-        'flowcell_channel_count': _to_int(flow_cell.get('channel_count')),
+        'flowcell_channel_count': to_int(flow_cell.get('channel_count')),
         'device_type': device.get('device_type'),
         'protocol_id': protocol_run_info.get('protocol_id'),
         'protocol_run_id': protocol_run_info.get('run_id'),
@@ -176,16 +175,16 @@ def collect_run_info_from_run_report(run_report: dict) -> dict:
     }
 
 
-def collect_run_yield_from_run_report(parsed_report: dict) -> dict:
+def collect_run_yield_from_run_report(parsed_report: dict) -> dict[str, Any]:
     """
     Total the yield over all acquisitions in a run report.
 
     :param parsed_report: Parsed `report_*.json`
     :type parsed_report: dict
     :return: Run yield. Values are None if no acquisition had a yield summary.
-    :rtype: dict[str, object]
+    :rtype: dict[str, Any]
     """
-    run_yield = {
+    run_yield: dict[str, Any] = {
         'num_reads_total': None,
         'num_reads_passed_filter': None,
         'yield_bases': None,
@@ -206,7 +205,7 @@ def collect_run_yield_from_run_report(parsed_report: dict) -> dict:
     return run_yield
 
 
-def collect_acquisition_runs_from_run_report(run_report: dict) -> list:
+def collect_acquisition_runs_from_run_report(run_report: dict) -> list[dict[str, Any]]:
     """
     Collect one record per acquisition in a run report. A run usually has a short
     platform-QC acquisition followed by the sequencing acquisition(s); `purpose`
@@ -215,7 +214,7 @@ def collect_acquisition_runs_from_run_report(run_report: dict) -> list:
     :param run_report: Parsed `report_*.json`
     :type run_report: dict
     :return: Acquisition records. Missing values are None.
-    :rtype: list[dict[str, object]]
+    :rtype: list[dict[str, Any]]
     """
     acquisitions = []
     for acquisition in run_report.get('acquisitions', []) or []:
@@ -247,9 +246,9 @@ def collect_acquisition_runs_from_run_report(run_report: dict) -> list:
             'percent_bases_passed_filter': _percent(num_bases_passed, num_bases_total),
             'basecalling_enabled': config_summary.get('basecalling_enabled'),
             'basecalling_model_version': config_summary.get('basecalling_model_version'),
-            'channel_count': _to_int(config_summary.get('channel_count')),
-            'sample_rate': _to_int(config_summary.get('sample_rate')),
-            'events_to_base_ratio': _to_float(config_summary.get('events_to_base_ratio')),
+            'channel_count': to_int(config_summary.get('channel_count')),
+            'sample_rate': to_int(config_summary.get('sample_rate')),
+            'events_to_base_ratio': to_float(config_summary.get('events_to_base_ratio')),
         })
 
     return acquisitions

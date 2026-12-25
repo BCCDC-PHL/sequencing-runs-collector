@@ -1,13 +1,15 @@
+"""
+Finding sequencing runs, and collecting and writing the data for each one.
+"""
+
 import csv
-import json
 import logging
 import os
 import re
 import shutil
-import traceback
 import datetime
 
-from typing import Iterable, Optional
+from typing import Any, Iterator, Optional
 from pathlib import Path
 
 import sequencing_runs_collector.illumina as illumina
@@ -16,32 +18,34 @@ import sequencing_runs_collector.parsers.nanopore as nanopore_parser
 import sequencing_runs_collector.parsers.samplesheet as samplesheet
 
 
-def get_instrument_info_by_sequencing_run_id(sequencing_run_id):
+def get_instrument_info_by_sequencing_run_id(sequencing_run_id: str) -> dict[str, str]:
     """
-    Get instrument info by sequencing run ID.
+    Get instrument info by sequencing run ID. The whole ID must match, so renamed copies
+    of a run directory (eg. `<sequencing_run_id>_old`) aren't recognized.
 
     :param sequencing_run_id: Sequencing run ID
     :type sequencing_run_id: str
-    :return: Instrument info
+    :return: Instrument info. Keys: [instrument_type, instrument_model], and instrument_id for Illumina
+             instruments. The type and model are `UNKNOWN` if the ID isn't recognized.
     :rtype: dict[str, str]
     """
     instrument = {}
-    if re.match(illumina.MISEQ_RUN_ID_REGEX, sequencing_run_id):
+    if re.fullmatch(illumina.MISEQ_RUN_ID_REGEX, sequencing_run_id):
         instrument['instrument_type'] = "ILLUMINA"
         instrument['instrument_model'] = "MISEQ"
         instrument['instrument_id'] = sequencing_run_id.split('_')[1]
-    elif re.match(illumina.NEXTSEQ_RUN_ID_REGEX, sequencing_run_id):
+    elif re.fullmatch(illumina.NEXTSEQ_RUN_ID_REGEX, sequencing_run_id):
         instrument['instrument_type'] = "ILLUMINA"
         instrument['instrument_model'] = "NEXTSEQ"
         instrument['instrument_id'] = sequencing_run_id.split('_')[1]
-    elif re.match(illumina.MISEQ_I100_RUN_ID_REGEX, sequencing_run_id):
+    elif re.fullmatch(illumina.MISEQ_I100_RUN_ID_REGEX, sequencing_run_id):
         instrument['instrument_type'] = "ILLUMINA"
         instrument['instrument_model'] = "MISEQ_I100"
         instrument['instrument_id'] = sequencing_run_id.split('_')[1]
-    elif re.match(nanopore.GRIDION_RUN_ID_REGEX, sequencing_run_id):
+    elif re.fullmatch(nanopore.GRIDION_RUN_ID_REGEX, sequencing_run_id):
         instrument['instrument_type'] = "NANOPORE"
         instrument['instrument_model'] = "GRIDION"
-    elif re.match(nanopore.PROMETHION_RUN_ID_REGEX, sequencing_run_id):
+    elif re.fullmatch(nanopore.PROMETHION_RUN_ID_REGEX, sequencing_run_id):
         instrument['instrument_type'] = "NANOPORE"
         instrument['instrument_model'] = "PROMETHION"
     else:
@@ -51,14 +55,14 @@ def get_instrument_info_by_sequencing_run_id(sequencing_run_id):
     return instrument
 
 
-def run_id_to_date(run_id):
+def run_id_to_date(run_id: str) -> Optional[str]:
     """
     Generate an ISO8601-formatted date from the run ID.
 
     :param run_id: Sequencing run ID
     :type run_id: str
-    :return: ISO8601-formatted date
-    :rtype: str
+    :return: ISO8601-formatted date, or None if the ID doesn't start with a 6 or 8-digit date.
+    :rtype: Optional[str]
     """
     run_date = None
     run_id_date_component = run_id.split('_')[0]
@@ -79,76 +83,78 @@ def run_id_to_date(run_id):
     return run_date
 
 
-def find_runs(config: dict[str, object]) -> Iterable[Optional[dict[str, object]]]:
+def find_runs(config: dict[str, Any]) -> Iterator[dict[str, Any]]:
     """
     Find all sequencing runs under all of the `run_parent_dirs` from the config.
     Runs are found by matching sub-directory names against the run ID regexes for each supported
     instrument model (see `get_instrument_info_by_sequencing_run_id`). Only directories containing
-    an `upload_complete.json` file are returned.
+    an `upload_complete.json` file are returned. Parent directories that don't exist or can't be
+    read are logged, and skipped.
 
     :param config: Application config.
-    :type config: dict[str, object]
-    :return: Dictionary of sequencin run info, indexed by sequencing run ID.
-    :rtype: Iterable[dict[str, object]]
+    :type config: dict[str, Any]
+    :return: Run info. Keys: [run_id, instrument_type, instrument_model, run_dir]
+    :rtype: Iterator[dict[str, Any]]
     """
-    run = {}
-    run_parent_dirs = config.get('run_parent_dirs', None)
-    if run_parent_dirs is not None:
-        for run_parent_dir in run_parent_dirs:
-            if run_parent_dir is not None and os.path.exists(run_parent_dir):
-                with os.scandir(run_parent_dir) as it:
-                    subdirs = list(it)
-                for subdir in subdirs:
-                    run_id = subdir.name
-                    instrument = get_instrument_info_by_sequencing_run_id(run_id)
-                    instrument_type = instrument['instrument_type']
-                    instrument_model = instrument['instrument_model']
-                    if instrument_model == "UNKNOWN":
-                        logging.debug(json.dumps({'event_type': 'sequencing_run_skipped', 'directory': subdir.path}))
-                        continue
-                    if subdir.is_dir() and os.path.exists(os.path.join(subdir.path, "upload_complete.json")):
-                        logging.debug(json.dumps({"event_type": "sequencing_run_found", "sequencing_run_id": run_id}))
-                        run = {
-                            "run_id": run_id,
-                            "instrument_type": instrument_type,
-                            "instrument_model": instrument_model,
-                            "run_dir": subdir.path,
-                        }
+    for run_parent_dir in config.get('run_parent_dirs') or []:
+        # It may not exist yet, eg. next year's archive directory.
+        if not run_parent_dir or not os.path.exists(run_parent_dir):
+            logging.info({"event_type": "run_parent_dir_not_found", "directory": run_parent_dir})
+            continue
+        try:
+            with os.scandir(run_parent_dir) as it:
+                subdirs = sorted(it, key=lambda entry: entry.name)
+        except OSError as e:
+            # Carry on with the others.
+            logging.error({"event_type": "run_parent_dir_unreadable", "directory": run_parent_dir, "error": str(e)})
+            continue
 
-                        yield run
+        for subdir in subdirs:
+            run_id = subdir.name
+            instrument = get_instrument_info_by_sequencing_run_id(run_id)
+            if instrument['instrument_model'] == "UNKNOWN":
+                logging.debug({'event_type': 'sequencing_run_skipped', 'directory': subdir.path})
+                continue
+            if subdir.is_dir() and os.path.exists(os.path.join(subdir.path, "upload_complete.json")):
+                logging.debug({"event_type": "sequencing_run_found", "sequencing_run_id": run_id})
+                yield {
+                    "run_id": run_id,
+                    "instrument_type": instrument['instrument_type'],
+                    "instrument_model": instrument['instrument_model'],
+                    "run_dir": subdir.path,
+                }
 
 
-def scan(config):
+def scan(config: dict[str, Any]) -> Iterator[dict[str, Any]]:
     """
-    Scanning involves looking for all existing runs...
+    Find all existing runs, and log how many there are.
 
     :param config: Application config.
-    :type config: dict[str, object]
-    :return: None
-    :rtype: NoneType
+    :type config: dict[str, Any]
+    :return: Run info for each run, as returned by `find_runs`
+    :rtype: Iterator[dict[str, Any]]
     """
-    logging.info(json.dumps({"event_type": "scan_start"}))
+    logging.info({"event_type": "scan_start"})
 
-    logging.debug(json.dumps({"event_type": "find_runs_start"}))
+    logging.debug({"event_type": "find_runs_start"})
     num_runs_found = 0
     for run in find_runs(config):
-        if run is not None:
-            num_runs_found += 1
-            yield run
+        num_runs_found += 1
+        yield run
 
-    logging.info(json.dumps({"event_type": "find_and_store_runs_complete", "num_runs_found": num_runs_found}))
+    logging.info({"event_type": "find_and_store_runs_complete", "num_runs_found": num_runs_found})
 
 
-def collect_illumina_run(config, run):
+def collect_illumina_run(config: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
     """
     Collect data for an Illumina sequencing run.
 
     :param config: Application config.
-    :type config: dict[str, object]
+    :type config: dict[str, Any]
     :param run: Run directory. Keys: [run_id, run_dir]
-    :type run: dict[str, object]
+    :type run: dict[str, Any]
     :return: Sequencing run data. Keys: [sequencing_run_id, flowcell_id, run_date, instrument_id, reads, clusters, yield, demultiplexings]
-    :rtype: dict[str, object]
+    :rtype: dict[str, Any]
     """
 
     run_dir = run['run_dir']
@@ -156,7 +162,7 @@ def collect_illumina_run(config, run):
     flowcell_id = run_id.split('_')[-1]
     instrument = get_instrument_info_by_sequencing_run_id(run_id)
     
-    sequencing_run = {
+    sequencing_run: dict[str, Any] = {
         'sequencing_run_id': run_id,
         'flowcell_id': flowcell_id,
     }
@@ -173,12 +179,12 @@ def collect_illumina_run(config, run):
         interop_summary = illumina.get_illumina_interop_summary(run_dir)
         sequencing_run.update(interop_summary)
     except Exception as e:
-        logging.error(json.dumps({
+        logging.error({
             'event_type': 'interop_summary_failed',
             'sequencing_run_id': run_id,
             'run_dir': run_dir,
             'error': str(e),
-        }))
+        })
     runinfo = illumina.get_runinfo(run_dir)
     sequencing_run.update(runinfo)
 
@@ -186,7 +192,7 @@ def collect_illumina_run(config, run):
 
     sequencing_run['demultiplexings'] = []
     for demultiplexing_output_dir in demultiplexing_output_dirs:
-        demultiplexing = {
+        demultiplexing: dict[str, Any] = {
             'demultiplexing_id': None,
             'demultiplexing_num': None,
             'samplesheet_path': None,
@@ -223,28 +229,36 @@ def collect_illumina_run(config, run):
 
         sequencing_run['demultiplexings'].append(demultiplexing)
 
+    if not any(d['sequenced_libraries'] for d in sequencing_run['demultiplexings']):
+        # The run won't be collected again, so make this visible.
+        logging.warning({
+            'event_type': 'no_libraries_collected',
+            'sequencing_run_id': run_id,
+            'num_demultiplexings': len(sequencing_run['demultiplexings']),
+        })
+
     return sequencing_run
 
 
-def collect_nanopore_run(config, run):
+def collect_nanopore_run(config: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
     """
     Collect data for an Oxford Nanopore sequencing run from the standard MinKNOW outputs
     in the run directory: `final_summary_*.txt`, `report_*.json` and the samplesheet.
     A missing or unreadable file is logged, and the fields that come from it are left blank.
 
     :param config: Application config.
-    :type config: dict[str, object]
+    :type config: dict[str, Any]
     :param run: Run info. Keys: [run_id, instrument_type, instrument_model, run_dir]
-    :type run: dict[str, object]
+    :type run: dict[str, Any]
     :return: Sequencing run data, with `acquisitions` and `sequenced_libraries` lists.
-    :rtype: dict[str, object]
+    :rtype: dict[str, Any]
     """
     sequencing_run_id = run['run_id']
     instrument_type = run['instrument_type']
     instrument_model = run['instrument_model']
     run_dir = run['run_dir']
 
-    sequencing_run = {
+    sequencing_run: dict[str, Any] = {
         'sequencing_run_id': sequencing_run_id,
         'run_date': run_id_to_date(sequencing_run_id),
         'acquisitions': [],
@@ -254,7 +268,7 @@ def collect_nanopore_run(config, run):
     report_json_path = nanopore.find_report_json(run_dir)
     run_report = nanopore.parse_report_json(report_json_path) if report_json_path else None
     if run_report is None:
-        logging.error(json.dumps({'event_type': 'failed_to_find_report_json', 'sequencing_run_id': sequencing_run_id, 'run_dir': run_dir}))
+        logging.error({'event_type': 'failed_to_find_report_json', 'sequencing_run_id': sequencing_run_id, 'run_dir': run_dir})
     else:
         sequencing_run.update(nanopore_parser.collect_run_info_from_run_report(run_report))
         sequencing_run.update(nanopore_parser.collect_run_yield_from_run_report(run_report))
@@ -266,7 +280,7 @@ def collect_nanopore_run(config, run):
     final_summary = None
     final_summary_path = nanopore.find_final_summary(run_dir)
     if final_summary_path is None:
-        logging.error(json.dumps({'event_type': 'failed_to_find_final_summary', 'sequencing_run_id': sequencing_run_id, 'run_dir': run_dir}))
+        logging.error({'event_type': 'failed_to_find_final_summary', 'sequencing_run_id': sequencing_run_id, 'run_dir': run_dir})
     else:
         final_summary = nanopore_parser.parse_final_summary(final_summary_path)
         for field in ('instrument_id', 'instrument_position', 'flowcell_id', 'protocol_id', 'protocol_run_id',
@@ -281,24 +295,24 @@ def collect_nanopore_run(config, run):
 
     samplesheet_path = nanopore.find_samplesheet(run_dir)
     if samplesheet_path is None:
-        logging.error(json.dumps({'event_type': 'failed_to_find_samplesheet', 'sequencing_run_id': sequencing_run_id, 'run_dir': run_dir}))
+        logging.error({'event_type': 'failed_to_find_samplesheet', 'sequencing_run_id': sequencing_run_id, 'run_dir': run_dir})
         return sequencing_run
     sequencing_run['samplesheet_path'] = os.path.relpath(samplesheet_path, run_dir)
 
     parsed_samplesheet = samplesheet.parse_samplesheet(samplesheet_path, instrument_type, instrument_model)
     if not parsed_samplesheet:
-        logging.error(json.dumps({'event_type': 'failed_to_parse_samplesheet', 'sequencing_run_id': sequencing_run_id, 'run_dir': run_dir}))
+        logging.error({'event_type': 'failed_to_parse_samplesheet', 'sequencing_run_id': sequencing_run_id, 'run_dir': run_dir})
         return sequencing_run
 
     project_id_translation = config.get('project_id_translation', {})
     fastq_dir = nanopore.find_fastq_output_dir(run_dir)
     for row in parsed_samplesheet:
         if not row.get('library_id'):
-            logging.warning(json.dumps({
+            logging.warning({
                 'event_type': 'samplesheet_alias_not_split',
                 'sequencing_run_id': sequencing_run_id,
                 'barcode': row.get('barcode'),
-            }))
+            })
             continue
         library_fastq_dir = None
         if fastq_dir is not None:
@@ -318,15 +332,15 @@ def collect_nanopore_run(config, run):
     if config.get('collect_fastq_stats', False) and sequencing_run['sequenced_libraries']:
         sequencing_summary_path = nanopore.find_sequencing_summary(run_dir, final_summary)
         if sequencing_summary_path is None:
-            logging.error(json.dumps({'event_type': 'failed_to_find_sequencing_summary', 'sequencing_run_id': sequencing_run_id, 'run_dir': run_dir}))
+            logging.error({'event_type': 'failed_to_find_sequencing_summary', 'sequencing_run_id': sequencing_run_id, 'run_dir': run_dir})
         else:
             barcodes = {lib['barcode'] for lib in sequencing_run['sequenced_libraries'] if lib['barcode']}
             timestamp_start = datetime.datetime.now()
-            logging.info(json.dumps({'event_type': 'summarize_sequencing_summary_start', 'sequencing_run_id': sequencing_run_id,
-                                     'sequencing_summary_path': str(sequencing_summary_path)}))
+            logging.info({'event_type': 'summarize_sequencing_summary_start', 'sequencing_run_id': sequencing_run_id,
+                                     'sequencing_summary_path': str(sequencing_summary_path)})
             read_stats = nanopore.summarize_reads_by_barcode(sequencing_summary_path, barcodes)
-            logging.info(json.dumps({'event_type': 'summarize_sequencing_summary_complete', 'sequencing_run_id': sequencing_run_id,
-                                     'duration_seconds': (datetime.datetime.now() - timestamp_start).total_seconds()}))
+            logging.info({'event_type': 'summarize_sequencing_summary_complete', 'sequencing_run_id': sequencing_run_id,
+                                     'duration_seconds': (datetime.datetime.now() - timestamp_start).total_seconds()})
             if read_stats is not None:
                 for lib in sequencing_run['sequenced_libraries']:
                     # A barcode with no reads at all doesn't appear in the summary.
@@ -338,8 +352,18 @@ def collect_nanopore_run(config, run):
     return sequencing_run
 
 
-def write_collected_illumina_run(collected_run: dict, run_output_path: Path):
+def write_collected_illumina_run(collected_run: dict[str, Any], run_output_path: Path) -> None:
     """
+    Write a collected Illumina run as CSVs in `run_output_path`: `<run_id>_run_summary.csv`, and
+    `<demultiplexing_id>_demultiplexing.csv` and `<demultiplexing_id>_sequenced_libraries.csv` in
+    `demultiplexings/<demultiplexing_id>/` for each demultiplexing.
+
+    :param collected_run: Run data, as returned by `collect_illumina_run`
+    :type collected_run: dict[str, Any]
+    :param run_output_path: Existing directory to write to
+    :type run_output_path: Path
+    :return: None
+    :rtype: None
     """
     sequencing_run_id = collected_run['sequencing_run_id']
 
@@ -368,7 +392,7 @@ def write_collected_illumina_run(collected_run: dict, run_output_path: Path):
     ]
 
     run_summary_output_path = os.path.join(run_output_path, f"{sequencing_run_id}_run_summary.csv")
-    with open(run_summary_output_path, 'w') as f:
+    with open(run_summary_output_path, 'w', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=run_summary_output_fieldnames, quoting=csv.QUOTE_MINIMAL, extrasaction='ignore')
         writer.writeheader()
         writer.writerow(collected_run)
@@ -420,7 +444,7 @@ def write_collected_illumina_run(collected_run: dict, run_output_path: Path):
             demultiplexing_output_dir,
             f"{demultiplexing_id}_demultiplexing.csv",
         )
-        with open(demultiplexing_output_path, 'w') as f:
+        with open(demultiplexing_output_path, 'w', newline='') as f:
             writer = csv.DictWriter(f, fieldnames=demultiplexing_output_fieldnames, quoting=csv.QUOTE_MINIMAL, extrasaction='ignore')
             writer.writeheader()
             writer.writerow(demultiplexing)
@@ -429,7 +453,7 @@ def write_collected_illumina_run(collected_run: dict, run_output_path: Path):
             demultiplexing_output_dir,
             f"{demultiplexing_id}_sequenced_libraries.csv"
         )
-        with open(sequenced_libraries_output_path, 'w') as f:
+        with open(sequenced_libraries_output_path, 'w', newline='') as f:
             writer = csv.DictWriter(f, fieldnames=sequenced_libraries_output_fieldnames, quoting=csv.QUOTE_MINIMAL, extrasaction='ignore')
             writer.writeheader()
             for sequenced_library in demultiplexing['sequenced_libraries']:
@@ -438,11 +462,18 @@ def write_collected_illumina_run(collected_run: dict, run_output_path: Path):
                 writer.writerow(sequenced_library)
 
     
-def write_collected_nanopore_run(collected_run: dict, run_output_path: Path):
+def write_collected_nanopore_run(collected_run: dict[str, Any], run_output_path: Path) -> None:
     """
     Write a collected Nanopore run as three CSVs in `run_output_path`:
     `<run_id>_run_summary.csv`, `<run_id>_acquisitions.csv` and
     `<run_id>_sequenced_libraries.csv`.
+
+    :param collected_run: Run data, as returned by `collect_nanopore_run`
+    :type collected_run: dict[str, Any]
+    :param run_output_path: Existing directory to write to
+    :type run_output_path: Path
+    :return: None
+    :rtype: None
     """
     sequencing_run_id = collected_run['sequencing_run_id']
 
@@ -522,7 +553,7 @@ def write_collected_nanopore_run(collected_run: dict, run_output_path: Path):
                 writer.writerow({**row, 'sequencing_run_id': sequencing_run_id})
 
 
-def collect_and_write_run(config: dict, run: dict, run_output_dir: Optional[str] = None) -> bool:
+def collect_and_write_run(config: dict[str, Any], run: dict[str, Any], run_output_dir: Optional[str] = None) -> bool:
     """
     Collect a single run and write its output files.
 
@@ -535,9 +566,9 @@ def collect_and_write_run(config: dict, run: dict, run_output_dir: Optional[str]
     collector from processing the others.
 
     :param config: Application config.
-    :type config: dict[str, object]
+    :type config: dict[str, Any]
     :param run: Run info. Keys: [run_id, instrument_type, instrument_model, run_dir]
-    :type run: dict[str, object]
+    :type run: dict[str, Any]
     :param run_output_dir: Exact directory to write this run's output into. If not given,
                            output goes to `<output_directory>/<illumina|nanopore>/<run_id>`,
                            as used by the collector daemon. Either way, an existing non-empty
@@ -553,7 +584,7 @@ def collect_and_write_run(config: dict, run: dict, run_output_dir: Optional[str]
     elif instrument_type == 'NANOPORE':
         collect, write, subdir = collect_nanopore_run, write_collected_nanopore_run, 'nanopore'
     else:
-        logging.error(json.dumps({'event_type': 'unsupported_instrument_type', 'sequencing_run_id': run_id, 'instrument_type': instrument_type}))
+        logging.error({'event_type': 'unsupported_instrument_type', 'sequencing_run_id': run_id, 'instrument_type': instrument_type})
         return False
 
     if run_output_dir is None:
@@ -563,23 +594,23 @@ def collect_and_write_run(config: dict, run: dict, run_output_dir: Optional[str]
 
     # Check before collecting, since collection (esp. FASTQ stats) can take a while.
     if os.path.isdir(run_output_dir) and os.listdir(run_output_dir):
-        logging.error(json.dumps({
+        logging.error({
             'event_type': 'output_dir_not_empty',
             'sequencing_run_id': run_id,
             'output_dir': run_output_dir,
-        }))
+        })
         return False
 
     timestamp_collect_run_start = datetime.datetime.now()
-    logging.info(json.dumps({
+    logging.info({
         'event_type': 'collect_run_start',
         'sequencing_run_id': run_id,
         'run_dir': run['run_dir'],
-    }))
+    })
     try:
         collected_run = collect(config, run)
         if collected_run is None:
-            logging.error(json.dumps({'event_type': 'collect_run_returned_none', 'sequencing_run_id': run_id}))
+            logging.error({'event_type': 'collect_run_returned_none', 'sequencing_run_id': run_id})
             return False
 
         if os.path.exists(tmp_output_dir):
@@ -591,21 +622,20 @@ def collect_and_write_run(config: dict, run: dict, run_output_dir: Optional[str]
             os.rmdir(run_output_dir)
         os.rename(tmp_output_dir, run_output_dir)
     except Exception as e:
-        logging.error(json.dumps({
+        logging.exception({
             'event_type': 'collect_run_failed',
             'sequencing_run_id': run_id,
             'run_dir': run['run_dir'],
             'error': str(e),
-            'traceback': traceback.format_exc(),
-        }))
+        })
         shutil.rmtree(tmp_output_dir, ignore_errors=True)
         return False
 
     timestamp_collect_run_complete = datetime.datetime.now()
-    logging.info(json.dumps({
+    logging.info({
         'event_type': 'run_data_written',
         'sequencing_run_id': run_id,
         'output_dir': os.path.abspath(run_output_dir),
         'collect_run_duration_seconds': (timestamp_collect_run_complete - timestamp_collect_run_start).total_seconds(),
-    }))
+    })
     return True

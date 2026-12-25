@@ -1,0 +1,26 @@
+name: Unit Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      # Not in editable mode, so that files missing from the package are noticed.
+      - run: pip install '.[dev]'
+      # Remove the source, so that the installed package is what's tested.
+      - run: mypy && rm -r sequencing_runs_collector
+      - run: ./test.sh

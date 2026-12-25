@@ -1,5 +1,4 @@
 import json
-import os
 import tempfile
 import unittest
 
@@ -108,6 +107,11 @@ class TestBudgetTracker(unittest.TestCase):
         self.write_run({1: []})
         self.write_legacy({'p': 5})
         self.assertEqual(self.export(), {('2026-11', 'p'): 5})
+
+    def test_renamed_copy_of_collected_run_is_not_counted(self):
+        self.write_run({1: [('A', 'p')]})
+        self.write_run({1: [('A', 'p')]}, run_id=f"{NEXTSEQ_RUN_ID}_old")
+        self.assertEqual(self.export(), {('2026-11', 'p'): 1})
 
     def test_existing_files_are_kept_when_input_is_missing(self):
         write(self.site / 'runs.json', 'existing')

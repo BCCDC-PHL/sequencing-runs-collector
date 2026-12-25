@@ -1,1 +1,3 @@
-__version__ = "0.1.0-alpha-0"
+"""
+Collects data from the output directories of Illumina and Oxford Nanopore sequencers.
+"""

@@ -1,0 +1,24 @@
+# systemd user service. See "Running as a service" in the docs.
+[Unit]
+Description=Collection of data from sequencing runs
+
+[Service]
+# Run the collector directly from its conda environment, without a wrapper script,
+# so that systemd's stop signal reaches it and it can finish the current run.
+# %h is the user's home directory. Adjust the path to the environment if necessary:
+# `conda env list` shows where it is.
+ExecStart=%h/.conda/envs/sequencing-runs-collector/bin/sequencing-runs-collector \
+    --config %h/.config/sequencing-runs-collector/config.json \
+    --log-file %h/.local/state/sequencing-runs-collector/logs/sequencing-runs-collector.log.jsonl
+WorkingDirectory=%h
+Restart=on-failure
+RestartSec=60
+# Send the stop signal to the collector only. It still needs its FASTQ stats
+# worker processes to finish the current run.
+KillMode=mixed
+# How long the collector has to finish the current run before it's killed. If
+# it's killed, the run is collected again from the start next time.
+TimeoutStopSec=300
+
+[Install]
+WantedBy=default.target
