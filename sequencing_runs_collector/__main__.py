@@ -9,6 +9,7 @@ import os
 import time
 import traceback
 
+import sequencing_runs_collector.budget_tracker as budget_tracker
 import sequencing_runs_collector.config
 import sequencing_runs_collector.core as core
 
@@ -61,6 +62,32 @@ def get_existing_run_output_ids(output_directory):
     return set(os.path.basename(d) for d in existing_run_output_dirs if os.path.isdir(d))
 
 
+def export_budget_tracker(config, num_runs_collected, last_export_state):
+    """
+    Update the budget tracker site's data after a scan, if it's configured and
+    there are new runs or config changes since the last successful export.
+    A failure is logged, and tried again after the next scan.
+
+    :param config: Application config
+    :type config: dict[str, object]
+    :param num_runs_collected: Number of runs collected by the scan
+    :type num_runs_collected: int
+    :param last_export_state: Return value of the previous call (None at first)
+    :type last_export_state: Optional[str]
+    :return: State of the last successful export, or None if one is still needed
+    :rtype: Optional[str]
+    """
+    state = budget_tracker.export_state(config)
+    if state is None or (state == last_export_state and num_runs_collected == 0):
+        return state
+    try:
+        budget_tracker.export(config)
+        return state
+    except Exception as e:
+        logging.error(json.dumps({"event_type": "budget_tracker_export_failed", "error": repr(e), "traceback": traceback.format_exc()}))
+        return None
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('-c', '--config', required=True)
@@ -83,6 +110,7 @@ def main():
     config = {}
     quit_when_safe = False
     scan_interval = DEFAULT_SCAN_INTERVAL_SECONDS
+    last_export_state = None
 
     while True:
         if quit_when_safe:
@@ -97,6 +125,7 @@ def main():
                 }))
             else:
                 scan_start_timestamp = datetime.datetime.now()
+                num_runs_collected = 0
                 existing_run_output_ids = get_existing_run_output_ids(config['output_directory'])
 
                 for run in core.scan(config):
@@ -110,11 +139,14 @@ def main():
 
                     config = load_config_or_keep_previous(args.config, config, log_level=logging.DEBUG)
                     # Errors from a single run are logged inside and never stop the scan.
-                    core.collect_and_write_run(config, run)
+                    if core.collect_and_write_run(config, run):
+                        num_runs_collected += 1
 
                 scan_complete_timestamp = datetime.datetime.now()
                 scan_duration_seconds = (scan_complete_timestamp - scan_start_timestamp).total_seconds()
                 logging.info(json.dumps({"event_type": "scan_complete", "scan_duration_seconds": scan_duration_seconds}))
+
+                last_export_state = export_budget_tracker(config, num_runs_collected, last_export_state)
 
             if quit_when_safe:
                 exit(0)
