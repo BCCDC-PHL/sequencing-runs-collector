@@ -80,6 +80,18 @@ class TestBudgetTracker(unittest.TestCase):
         self.assertEqual(self.export()[('2026-12', 'PRJ_TWO_X')], 1)
         self.assertEqual({r['sequencing_instrument_id'] for r in self.runs()}, {'SH01373', 'GXB99999'})
 
+    def test_libraries_by_run(self):
+        self.write_run({1: [('A', 'q'), ('B', 'p'), ('C', 'q'), ('D', '')]})
+        self.write_legacy({'p': 5}, run_id="220101_VH00123_69_AAAAAAAM5")
+        self.export()
+        by_run = json.loads((self.site / 'libraries_by_run.json').read_text())
+        self.assertEqual([(r['sequencing_run_id'], r['project_id'], r['num_sequenced_libraries']) for r in by_run], [
+            ("220101_VH00123_69_AAAAAAAM5", 'p', 5),
+            (NEXTSEQ_RUN_ID, '_NONE_', 1),
+            (NEXTSEQ_RUN_ID, 'p', 1),
+            (NEXTSEQ_RUN_ID, 'q', 2),
+        ])
+
     def test_only_latest_demultiplexing_with_libraries_is_counted(self):
         self.write_run({2: [('A', 'old')], 10: [('A', 'new'), ('B', 'new')], 11: []})
         self.assertEqual(self.export(), {('2026-11', 'new'): 2})

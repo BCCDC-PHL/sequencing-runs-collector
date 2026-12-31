@@ -2,7 +2,7 @@
 
 The collector can also produce the data files for the
 [sequencing budget tracker site](https://github.com/BCCDC-PHL/sequencing-budget-tracker-site):
-`runs.json` and `libraries_by_month.json`. To turn this on, add a `budget_tracker` section to the config:
+`runs.json`, `libraries_by_month.json` and `libraries_by_run.json`. To turn this on, add a `budget_tracker` section to the config:
 
 ```json
 {

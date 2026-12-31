@@ -4,6 +4,7 @@ tracker site loads:
 
   runs.json                 one entry per sequencing run
   libraries_by_month.json   libraries sequenced per project per month
+  libraries_by_run.json     libraries sequenced per project in each run
 
 This only reads the collector's own output, never the run directories. The
 daemon runs it after each scan when the config has a `budget_tracker` section,
@@ -247,6 +248,7 @@ def export(config: dict[str, Any]) -> None:
         raise ValueError(f"No sequenced libraries found under {config['output_directory']}")
 
     runs_out = []
+    by_run_out = []
     by_month: Counter[tuple[str, str]] = Counter()
     for run in sorted(runs.values(), key=lambda r: (r['sequencing_run_date'], r['sequencing_run_id'])):
         counts = run['counts']
@@ -254,7 +256,12 @@ def export(config: dict[str, Any]) -> None:
             **{k: v for k, v in run.items() if k != 'counts'},
             'num_sequenced_libraries': sum(counts.values()),
         })
-        for project_id, n in counts.items():
+        for project_id, n in sorted(counts.items()):
+            by_run_out.append({
+                'sequencing_run_id': run['sequencing_run_id'],
+                'project_id': project_id,
+                'num_sequenced_libraries': n,
+            })
             by_month[(run['sequencing_run_date'][:7], project_id)] += n
     by_month_out = [
         {'month': month, 'project_id': project_id, 'num_sequenced_libraries': n}
@@ -264,6 +271,7 @@ def export(config: dict[str, Any]) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     _write_json(output_dir / 'runs.json', runs_out)
     _write_json(output_dir / 'libraries_by_month.json', by_month_out)
+    _write_json(output_dir / 'libraries_by_run.json', by_run_out)
     _log(logging.INFO, 'budget_tracker_export_complete', output_dir=str(output_dir.absolute()),
          num_runs=len(runs_out), num_collected_runs=len(collected), num_legacy_runs=len(legacy))
 
